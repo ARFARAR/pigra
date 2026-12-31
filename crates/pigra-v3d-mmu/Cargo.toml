@@ -1,0 +1,22 @@
+[package]
+name = "pigra-v3d-mmu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pigra-regs = { path = "../pigra-regs" }
+pigra-asm  = { path = "../pigra-asm" }
+
+[dev-dependencies]
+pigra-test-bank = { path = "../pigra-test-bank" }
+
+[features]
+# Enables `src/asm_canary.rs` — an `#[inline(never)] #[unsafe(no_mangle)]`
+# wrapper around `insert::insert_ptes`, which gives its PTE store loop a symbol
+# to disassemble.
+asm-canary = []
+
+[lib]
+crate-type = ["rlib"]

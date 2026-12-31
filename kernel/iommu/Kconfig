@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0
+
+config IOMMU_PIGRA_BCM2712
+	tristate "Pigra-rust BCM2712 IOMMU driver (Raspberry Pi 5)"
+	depends on RUST
+	depends on ARM64
+	depends on OF
+	depends on IOMMU_API
+	depends on IOMMU_PT_BCM2712
+	help
+	  Replacement for the built-in bcm2712-iommu and bcm2712-iommu-cache
+	  drivers. Register sequencing comes from the pigra-rust mirror crate
+	  (crates/pigra-iommu); the iommu_ops glue and locking are a C port of
+	  drivers/iommu/bcm2712-iommu.c, whose page table is the built-in
+	  generic_pt bcm2712 format (IOMMU_PT_BCM2712, selected by
+	  BCM2712_IOMMU=y), called through its GENERIC_PT_IOMMU exports.
+
+	  Binds the "brcm,pigra-iommu" / "brcm,pigra-iommuc" compatibles the
+	  pigra-iommu.dtbo overlay puts on the DT nodes so the built-in driver
+	  leaves them alone.
+
+	  Once a client device is attached, the IOMMU core holds a module
+	  reference per client: the module cannot be unloaded until reboot.
+
+	  If unsure, say N.

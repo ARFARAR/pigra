@@ -1,0 +1,13 @@
+/linux/
+/target/
+/kernel/iommu/pigra-iommu.dtbo
+*.o
+*.ko
+*.mod
+*.mod.c
+*.rmeta
+*.symvers
+.*.cmd
+.tmp_versions/
+.module-common.*
+modules.order

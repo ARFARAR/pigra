@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0
+
+config DRM_PIGRA_V3D
+	tristate "Pigra-rust V3D 7.1 driver (Raspberry Pi 5)"
+	depends on RUST
+	depends on DRM
+	depends on ARM64
+	depends on OF
+	help
+	  Rust kernel-module wrapper around the pigra-rust workspace's V3D 7.1
+	  mirror: the BCM2712 GPU driver behind Mesa's v3d and v3dv. A DRM
+	  render node with shmem GEM objects mapped by the V3D MMU,
+	  SUBMIT_CL/TFU/CSD/CPU on drm_sched through a C shim, perfmon and
+	  runtime PM.
+
+	  The module is built out of tree, which does not read this entry.
+	  An in-tree build also has to select DRM_SCHED, DRM_EXEC and
+	  DRM_GEM_SHMEM_HELPER, as upstream DRM_V3D does.
+
+	  If unsure, say N.

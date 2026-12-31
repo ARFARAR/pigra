@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pigra-asm",
+    "crates/pigra-cref",
+    "crates/pigra-drm",
+    "crates/pigra-hdmi",
+    "crates/pigra-hevc",
+    "crates/pigra-hvs",
+    "crates/pigra-iommu",
+    "crates/pigra-pv",
+    "crates/pigra-regs",
+    "crates/pigra-v3d-mmu",
+    "crates/pigra-test-bank",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

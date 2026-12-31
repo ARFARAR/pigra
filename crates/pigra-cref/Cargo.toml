@@ -1,0 +1,16 @@
+[package]
+name = "pigra-cref"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[build-dependencies]
+cc = "=1.11.1"
+
+[dev-dependencies]
+pigra-drm       = { path = "../pigra-drm" }
+pigra-test-bank = { path = "../pigra-test-bank" }

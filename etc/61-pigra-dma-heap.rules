@@ -1,0 +1,10 @@
+# /etc/udev/rules.d/61-pigra-dma-heap.rules: pick the right heap for video buffers. Installed by pigra.sh.
+#
+# The distribution's 60-dma-heap.rules links /dev/dma_heap/vidbuf_cached to the "system" heap when an IOMMU is
+# listed in /proc/iomem, and to the small CMA heap otherwise. On a pigra boot no IOMMU is listed until pigra_iommu
+# binds, so an event handled before that picks CMA, and a 4K HEVC decode then runs out of memory. This rule
+# replays the dma_heap events once an IOMMU is bound.
+#
+# DRIVER is the platform driver's name (pigra-iommu), not the module's (pigra_iommu). It binds three devices; the
+# replay is idempotent.
+ACTION=="bind", SUBSYSTEM=="platform", DRIVER=="pigra-iommu", RUN+="/usr/bin/udevadm trigger --action=change --subsystem-match=dma_heap"

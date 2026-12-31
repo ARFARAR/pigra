@@ -1,0 +1,34 @@
+[package]
+name = "pigra-hdmi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pigra-regs = { path = "../pigra-regs" }
+pigra-asm  = { path = "../pigra-asm" }
+
+[dev-dependencies]
+pigra-test-bank = { path = "../pigra-test-bank" }
+pigra-cref      = { path = "../pigra-cref" }
+criterion = { version = "=0.8.2", default-features = false, features = ["plotters", "cargo_bench_support"] }
+proptest        = "=1.12.0"
+
+[features]
+# Enables `src/asm_canary.rs`: `#[inline(never)] #[unsafe(no_mangle)]`
+# wrappers around the VC6 PHY arithmetic, so that their assembly can be
+# extracted and compared with the C reference's, and `const` assertions on
+# the values those functions produce.
+asm-canary = []
+
+[lib]
+crate-type = ["rlib"]
+
+[[bench]]
+name = "phy_vs_cref"
+harness = false
+
+[[bench]]
+name = "audio_vs_cref"
+harness = false

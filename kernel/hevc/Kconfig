@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0
+
+config MEDIA_PIGRA_HEVC
+	tristate "Pigra-rust Argon HEVC decoder driver (Raspberry Pi 5)"
+	depends on RUST
+	depends on ARM64
+	depends on OF
+	help
+	  Rust kernel-module wrapper around the pigra-rust workspace's Argon
+	  HEVC decoder mirror: the BCM2712 V4L2 stateless HEVC decoder (Main
+	  and Main10, SAND and NV12 capture), registered like rpi_hevc_dec as
+	  /dev/video19 under the driver name pigra_hevc.
+
+	  The module is built out of tree, and such a build does not read
+	  this entry: it has no selects yet, which an in-tree build needs.
+
+	  If unsure, say N.

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Pi 5 BCM2712 DT overlay: hand the three IOMMUs and their shared TLB cache
+ * to pigra_iommu.ko.
+ *
+ * The in-tree drivers are built in (CONFIG_BCM2712_IOMMU=y,
+ * builtin_platform_driver at 7.4 bcm2712-iommu.c:662 / bcm2712-iommu-cache.c:84):
+ * they cannot be blacklisted or rmmod'ed. Renaming the nodes' `compatible`
+ * makes them match nothing built in; pigra_iommu's OF tables list the new
+ * names. Deviation DEV-105.
+ *
+ * Targets are the nodes' labels, not their paths: rpi-7.4.y moved iommu4 and
+ * iommuc to mainline bcm2712.dtsi as /axi/iommu@1000005200 and
+ * /axi/iommuc@1000005b00 (7.4 bcm2712.dtsi:666, :674), while iommu2 and iommu5 stay /axi/iommu@5100 and /axi/iommu@5280
+ * (7.4 bcm2712-ds.dtsi:27, :37). The labels iommu2, iommu4, iommu5, iommuc
+ * are the same in 7.2.7 (7.2 bcm2712-ds.dtsi:275, :284, :293, :302), and both
+ * trees build the base dtbs with symbols (arch/arm64/boot/dts/broadcom/
+ * Makefile:4, DTC_FLAGS := -@), so the firmware resolves this one overlay
+ * against either kernel's dtb.
+ *
+ * Only `compatible` changes: `reg`, the cache phandle (7.4
+ * `brcm,iommu-cache = <&iommuc>`, 7.2 `cache`), `aperture-base`,
+ * `aperture-size`, `dma-iova-offset`, `#iommu-cells` and every client's
+ * `iommus = <&iommuN>` phandle are left untouched.
+ *
+ * Build: dtc -@ -I dts -O dtb -o pigra-iommu.dtbo pigra-iommu.dts
+ * Activate: copy to the overlays directory of the boot layout in use and add
+ * `dtoverlay=pigra-iommu` to config.txt.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2712";
+
+	fragment@0 {
+		target = <&iommu2>;
+		__overlay__ {
+			compatible = "brcm,pigra-iommu";
+		};
+	};
+
+	fragment@1 {
+		target = <&iommu4>;
+		__overlay__ {
+			compatible = "brcm,pigra-iommu";
+		};
+	};
+
+	fragment@2 {
+		target = <&iommu5>;
+		__overlay__ {
+			compatible = "brcm,pigra-iommu";
+		};
+	};
+
+	fragment@3 {
+		target = <&iommuc>;
+		__overlay__ {
+			compatible = "brcm,pigra-iommuc";
+		};
+	};
+};
