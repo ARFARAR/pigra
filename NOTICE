@@ -1,3 +1,6 @@
+Pigra
+Copyright (C) 2026 Aleksei Riapolov
+
 Pigra is a derivative work of drivers of the Linux kernel, taken from the
 Raspberry Pi kernel tree (https://github.com/raspberrypi/linux, branch
 rpi-7.4.y). The Rust code re-implements their C code, and crates/pigra-cref
@@ -5,7 +8,7 @@ contains copies of C functions that the tests compare with. The comments name
 the source file and line. The whole work is distributed under the GNU General
 Public License, version 2 only (see LICENSE).
 
-This file keeps the copyright notices of the sources.
+The rest of this file keeps the copyright notices of the sources.
 
 
 1. Sources under the GPL

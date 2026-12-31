@@ -12,7 +12,8 @@ on them unchanged.
 | `pigra_hevc` | the HEVC decoder | `rpi-hevc-dec` |
 
 **Status: experimental.** The stack is tested by its author on one board, a Raspberry Pi 5 Model B with
-the D0 stepping of the BCM2712. Expect bugs. A bug in a kernel driver can hang the machine and lose unsaved data. This
+the D0 stepping of the BCM2712. Everything, the kernel included, was built and tested with Rust 1.99.1 on Linux 7.4.0; other
+versions are untested. Expect bugs. A bug in a kernel driver can hang the machine and lose unsaved data. This
 project is not affiliated with Raspberry Pi Ltd or Broadcom.
 
 ## An experiment with AI
@@ -76,16 +77,29 @@ sudo reboot "0 tryboot"   # boot it once
 
 Read [docs/install.md](docs/install.md) first: it lists the packages, what is written where, and how to go back.
 
-### mpv: change one default
+### mpv and ffmpeg: turn the decoder on
 
-mpv decodes in software unless told otherwise (`hwdec=no`), and then the HEVC decoder of the Pi stays idle. Turn it on:
+Both programs decode in software unless told otherwise, and then the HEVC decoder of the Pi stays idle. These are defaults
+of the programs, not of the drivers.
+
+**mpv** needs `hwdec=auto`:
 
 ```sh
 mkdir -p ~/.config/mpv && echo 'hwdec=auto' >> ~/.config/mpv/mpv.conf
 ```
 
 With a 4K 10 bit clip this takes the load of mpv from more than three CPU cores to 6 % of one, and from about 340 dropped
-frames in 20 seconds to none. This is a setting of mpv, not of the drivers. Numbers: [docs/performance.md](docs/performance.md).
+frames in 20 seconds to none.
+
+**ffmpeg** needs `-hwaccel drm` before `-i`, for example to convert HEVC to H.264:
+
+```sh
+ffmpeg -hwaccel drm -i input.mp4 -vf scale=1920:1080,format=yuv420p -c:v libx264 -preset veryfast output.mp4
+```
+
+This made the conversion of 4K HEVC to 1080p H.264 1.8 times as fast, and that of 1080p HEVC 1.2 times, with a bit-identical
+result. The encoder still runs on the CPU, because the Pi 5 has no hardware encoder. All numbers:
+[docs/performance.md](docs/performance.md).
 
 ## Source layout
 
@@ -107,7 +121,12 @@ cargo test --workspace
 Open an issue with the output of `./pigra.sh status` and `./pigra.sh check`, the kernel log, the monitor and mode, and what
 you were running. Please check first whether the distribution's kernel shows the same problem.
 
-## Licence
+## Licence and authorship
 
-GPL-2.0-only, see [LICENSE](LICENSE). The drivers are derived from the C drivers in the Raspberry Pi Linux kernel.
+Copyright (C) 2026 Aleksei Riapolov, the original author of pigra.
+
+GPL-2.0-only, see [LICENSE](LICENSE). The drivers are derived from the C drivers in the Raspberry Pi Linux kernel, so they stay
+under the licence of the kernel. You may use, change and pass them on under its terms. Whoever passes them on, changed or
+not, has to keep the copyright notices, this one included, mark the changes, and offer the source code under the same licence.
+
 [NOTICE](NOTICE) lists the source files, their copyright holders and the notices of the parts under other licences.

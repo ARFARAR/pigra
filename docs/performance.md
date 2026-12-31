@@ -68,6 +68,20 @@ two runs each. CPU is the load of the mpv process, where 100 % is one core. 20 s
 
 With `hwdec=auto` the frames also go to the GPU without a copy. mpv 0.40.0, one monitor, 3440x1440 at 60 Hz.
 
+## Converting HEVC to H.264 with and without `-hwaccel drm`
+
+ffmpeg decodes in software by default. `ffmpeg [-hwaccel drm] -i CLIP -an ... -c:v libx264 -preset veryfast -f md5 -`, output
+1920x1080 `yuv420p`, on pigra only, **one run each**. The MD5 of the encoded stream is the same with and without the option.
+CPU time is the user time of ffmpeg, summed over all cores.
+
+| clip | frames | default | `-hwaccel drm` | speed | CPU time |
+|---|---|---|---|---|---|
+| 3840x2160, 24 fps, 10 bit | 240 | 20.0 fps | 37.0 fps | 1.8x | 44 s → 20 s |
+| 3840x2160, 60 fps, 8 bit | 240 | 15.4 fps | 28.0 fps | 1.8x | 61 s → 32 s |
+| 1920x1080, 24 fps, 8 bit | 480 | 30.4 fps | 37.5 fps | 1.2x | 60 s → 47 s |
+
+The rest of the time is the encoder, which runs on the CPU. A slower preset leaves less to gain.
+
 ## Setup
 
 - Raspberry Pi 5 Model B Rev 1.1, BCM2712 stepping D0, no throttling during the runs, NVMe disk.
