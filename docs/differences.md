@@ -88,8 +88,8 @@ Raspberry Pi 5 is known to lead there.
 - DEV-41. Some async page flips are refused. A flip to a framebuffer with a different pitch,
   modifier or size returns `-EINVAL`. The C driver accepts it and scans the new buffer out with
   the old layout. A flip while the primary plane is not visible returns `-EINVAL` too. The C
-  driver then writes to a display list that the plane no longer has (`vc4_plane.c:2555`), and the
-  kernel crashes with a NULL pointer access. This was measured. Ours also updates the pointers of
+  driver then reads the display list of a plane that has none (`vc4_plane.c:2555`), and the kernel
+  crashes with a NULL pointer access. This was measured. Ours also updates the pointers of
   all planes of a multi-planar format, where the C driver updates only the first. That and the
   first case were found by reading the code.
 - DEV-43. An async page flip returns `-EBUSY` while the flip of an earlier commit is still

@@ -36,13 +36,13 @@ composite output, no writeback connectors, no system sleep.
 
 ## Performance
 
-The aim is parity with the C drivers. 3D alone and video decoding alone run at the same speed within the noise of the
-measurement. Both columns are from the same overclocked board on the same day:
+The aim is parity with the C drivers. 3D alone and video decoding alone run at the same speed, to about 1 %. Both columns are
+from the same overclocked board on the same day:
 
 | | pigra | C drivers |
 |---|---|---|
-| glmark2 (four scenes), window | 1576 | 1556 |
-| glmark2 (four scenes), off screen | 591 | 589 |
+| glmark2 (all 33 scenes), window | 2091 | 2094 |
+| glmark2 (all 33 scenes), off screen | 880 | 888 |
 | HEVC 3840x2160, 8 bit, 118 Mbit/s | 95 fps | 94 fps |
 | HEVC 3840x2160, 10 bit, 29 Mbit/s | 61 fps | 61 fps |
 
@@ -55,8 +55,8 @@ the frames of each output on its own:
 | monitor with 3D | 9.6 | 4.0 |
 | monitor with the 4K video | 4.0 | 4.0 |
 
-The price is the benchmark score: the GPU also draws the additional frames of the desktop, and glmark2 itself scores 73
-against 93 in this case.
+The price is the benchmark score: the GPU also draws the additional frames of the desktop, and glmark2 itself, with
+four scenes, scores 73 against 93 in this case.
 
 Method, clocks and the remaining numbers: [docs/performance.md](docs/performance.md).
 

@@ -9,26 +9,60 @@ is slower, with either stack. The point of the numbers is the comparison of the 
 
 ## 3D: glmark2
 
-`glmark2-es2-wayland -b shading -b refract -b terrain -b build:use-vbo=true` in a labwc session, 23 runs in a window
-of 800x600 and 23 off screen, alternately, over 30 minutes. Median, with the 10th and 90th percentile in brackets.
+`glmark2-es2-wayland` with its default suite of 33 scenes in a labwc session, three runs in a window of 800x600 and three
+off screen (`--off-screen`), alternately, each stack after a fresh boot. Median, with minimum and maximum in brackets.
 
-| | pigra | C drivers | ratio |
+| score | pigra | C drivers | ratio |
 |---|---|---|---|
-| window: score | 1576 (1568–1583) | 1556 (1544–1580) | 101.3 % |
-| window: build, fps | 3358 (3332–3379) | 3292 (3269–3380) | 102.0 % |
-| window: shading, fps | 2760 (2747–2779) | 2752 (2712–2771) | 100.3 % |
-| window: refract, fps | 105 (105–107) | 105 (105–106) | 100.0 % |
-| window: terrain, fps | 85 (84–85) | 84 (83–86) | 101.2 % |
-| off screen: score | 591 (588–592) | 589 (586–592) | 100.3 % |
-| off screen: build, fps | 1131 (1126–1136) | 1133 (1129–1138) | 99.8 % |
-| off screen: shading, fps | 1049 (1043–1057) | 1044 (1032–1055) | 100.5 % |
-| off screen: refract, fps | 103 (101–103) | 101 (101–103) | 102.0 % |
-| off screen: terrain, fps | 84 (83–84) | 83 (82–84) | 101.2 % |
+| window | 2091 (2080–2104) | 2094 (2014–2107) | 99.9 % |
+| off screen | 880 (880–884) | 888 (883–892) | 99.1 % |
+
+In a window the two stacks are equal. Off screen, pigra is about 1 % slower, and that holds for nearly all scenes. The
+medians of the single scenes follow. Between runs a scene varies by up to 5 % with pigra and up to 14 % with the C drivers,
+so a difference of a few per cent in one scene means nothing by itself.
+
+| scene, fps | window: pigra | C drivers | ratio | off screen: pigra | C drivers | ratio |
+|---|---|---|---|---|---|---|
+| build (use-vbo=false) | 2472 | 2512 | 98.4 % | 1009 | 1031 | 97.9 % |
+| build (use-vbo=true) | 3381 | 3358 | 100.7 % | 1109 | 1130 | 98.1 % |
+| texture (nearest) | 2641 | 2696 | 98.0 % | 1031 | 1051 | 98.1 % |
+| texture (linear) | 2611 | 2666 | 97.9 % | 1027 | 1048 | 98.0 % |
+| texture (mipmap) | 2700 | 2765 | 97.6 % | 1048 | 1064 | 98.5 % |
+| shading (gouraud) | 2664 | 2755 | 96.7 % | 1028 | 1047 | 98.2 % |
+| shading (blinn-phong-inf) | 2682 | 2649 | 101.2 % | 1030 | 1047 | 98.4 % |
+| shading (phong) | 2467 | 2449 | 100.7 % | 1001 | 1007 | 99.4 % |
+| shading (cel) | 2419 | 2415 | 100.2 % | 996 | 1002 | 99.4 % |
+| bump (high-poly) | 1252 | 1240 | 101.0 % | 725 | 727 | 99.7 % |
+| bump (normals) | 3145 | 3142 | 100.1 % | 1120 | 1135 | 98.7 % |
+| bump (height) | 2972 | 2970 | 100.1 % | 1091 | 1097 | 99.5 % |
+| effect2d (edge) | 1266 | 1270 | 99.7 % | 722 | 725 | 99.6 % |
+| effect2d (blur) | 575 | 583 | 98.6 % | 434 | 436 | 99.5 % |
+| pulsar | 3363 | 3404 | 98.8 % | 1186 | 1197 | 99.1 % |
+| desktop (blur) | 287 | 288 | 99.7 % | 303 | 304 | 99.7 % |
+| desktop (shadow) | 1026 | 1017 | 100.9 % | 941 | 949 | 99.2 % |
+| buffer (map) | 656 | 654 | 100.3 % | 589 | 582 | 101.2 % |
+| buffer (subdata) | 603 | 586 | 102.9 % | 550 | 554 | 99.3 % |
+| buffer (interleaved, map) | 704 | 696 | 101.1 % | 605 | 615 | 98.4 % |
+| ideas | 2492 | 2476 | 100.6 % | 834 | 857 | 97.3 % |
+| jellyfish | 1706 | 1705 | 100.1 % | 903 | 915 | 98.7 % |
+| terrain | 83 | 84 | 98.8 % | 84 | 84 | 100.0 % |
+| shadow | 321 | 322 | 99.7 % | 284 | 285 | 99.6 % |
+| refract | 105 | 105 | 100.0 % | 101 | 104 | 97.1 % |
+| conditionals (f-steps=0, v-steps=0) | 3642 | 3639 | 100.1 % | 1193 | 1204 | 99.1 % |
+| conditionals (f-steps=5, v-steps=0) | 2864 | 2852 | 100.4 % | 1190 | 1198 | 99.3 % |
+| conditionals (f-steps=0, v-steps=5) | 3636 | 3608 | 100.8 % | 1197 | 1205 | 99.3 % |
+| function (f-complexity=low, f-steps=5) | 3252 | 3261 | 99.7 % | 1200 | 1208 | 99.3 % |
+| function (f-complexity=medium, f-steps=5) | 2379 | 2374 | 100.2 % | 1073 | 1079 | 99.4 % |
+| loop (f-loop=false, f-steps=5, v-steps=5) | 3187 | 3163 | 100.8 % | 1199 | 1207 | 99.3 % |
+| loop (f-steps=5, f-uniform=false, v-steps=5) | 3166 | 3153 | 100.4 % | 1198 | 1208 | 99.2 % |
+| loop (f-steps=5, f-uniform=true, v-steps=5) | 2256 | 2258 | 99.9 % | 1092 | 1097 | 99.5 % |
 
 ## 3D next to a 4K video
 
-With a 4K video on one monitor and glmark2 in a window on the other, the GPU is saturated. pigra then puts more than twice
-as many frames on the glmark2 monitor and loses none on the video monitor, while the score of glmark2 itself is lower:
+With a 4K video on one monitor and glmark2 in a window on the other, the GPU is saturated. glmark2 runs four scenes here
+(`-b shading -b refract -b terrain -b build:use-vbo=true`), so its scores do not compare with the table above. pigra puts
+more than twice as many frames on the glmark2 monitor and loses none on the video monitor, while the score of glmark2
+itself is lower:
 
 | | pigra | C drivers |
 |---|---|---|
