@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Parity of `cache::clean` and of a CSD job's timeout progress with 7.4.0
 //! `v3d_clean_caches` (v3d_gem.c:214-248), `v3d_csd_job_run` (v3d_sched.c:371)
-//! and `v3d_csd_job_timedout` (v3d_sched.c:777-794), compiled from
+//! and `v3d_csd_job_timedout` (v3d_sched.c:777-794), the last two with mainline
+//! commit d0734ce1015e (deviation DEV-135), compiled from
 //! `crates/pigra-cref/cref/v3d_clean_timeout.c`.
 
 use std::cell::Cell;
@@ -14,12 +15,12 @@ use pigra_cref::{
 use pigra_drm::cache::clean;
 use pigra_drm::error::CacheError;
 use pigra_drm::timeout::{JobProgress, ProgressSnapshot};
-use pigra_regs::csd::V3D_CSD_CURRENT_CFG4;
+use pigra_regs::csd::{V3D_CSD_CURRENT_CFG4, V3D_V7_CSD_EXT_STATUS};
 use pigra_regs::ctl::{V3D_CTL_L2TCACTL, l2tcactl};
-use pigra_test_bank::{ReadOnlyBank, StatefulBank};
+use pigra_test_bank::{ReadOnlyBank, StatefulBank, looks};
 use proptest::prelude::*;
 
-/// Poll budget of both sides.
+/// Looks per wait, on both sides.
 const MAX_ITERS: u32 = 4;
 
 /// A bank whose L2TCACTL shows the busy bit written for `busy[k]` reads after
@@ -63,7 +64,7 @@ fn clean_writes_match_upstream_for_every_poll_outcome() {
                 .collect();
 
             let bank = l2t_bank([tmu, l2t]);
-            let _ = clean(&bank, MAX_ITERS);
+            let _ = clean(&bank, looks(MAX_ITERS));
             assert_eq!(*bank.writes.borrow(), expected, "busy reads {tmu}, {l2t}");
         }
     }
@@ -75,7 +76,7 @@ fn clean_reports_every_timeout_upstream_logs() {
     for tmu in [0, MAX_ITERS] {
         for l2t in [0, MAX_ITERS] {
             let c = reference_clean([tmu, l2t]);
-            let reported = match clean(&l2t_bank([tmu, l2t]), MAX_ITERS) {
+            let reported = match clean(&l2t_bank([tmu, l2t]), looks(MAX_ITERS)) {
                 Ok(()) => 0,
                 Err(CacheError::TmuWcfTimeout) => cref_clean_errors::TMU,
                 Err(CacheError::L2tCleanTimeout) => cref_clean_errors::L2T,
@@ -88,55 +89,86 @@ fn clean_reports_every_timeout_upstream_logs() {
     }
 }
 
+/// A CSD_EXT_STATUS word with `ids` supergroup IDs allocated.
+fn ext_status(ids: u32) -> u32 {
+    ids << 3
+}
+
 /// The verdicts of a CSD job queued with `cfg4` batches whose timeouts read
-/// `batches`: `(upstream, mirror)`, `true` = GPU reset.
-fn csd_verdicts(cfg4: u32, batches: &[u32]) -> (Vec<bool>, Vec<bool>) {
+/// `(batches, CSD_EXT_STATUS)`: `(upstream, mirror)`, `true` = GPU reset.
+fn csd_verdicts(cfg4: u32, expiries: &[(u32, u32)]) -> (Vec<bool>, Vec<bool>) {
     let mut job = CrefCsdJob {
         cfg4,
-        timedout_batches: 0,
+        ..CrefCsdJob::default()
     };
     // SAFETY: `job` is a valid `CrefCsdJob`, here and below.
     unsafe { pigra_cref_v3d_csd_job_run(&mut job) };
     let progress = JobProgress::default();
     progress.start_csd(cfg4);
 
-    batches
+    expiries
         .iter()
-        .map(|&now| {
-            let upstream = unsafe { pigra_cref_v3d_csd_job_timedout(&mut job, now) } == 1;
-            let bank = ReadOnlyBank::new(HashMap::from([(V3D_CSD_CURRENT_CFG4, now)]));
+        .map(|&(batches, ext)| {
+            let upstream = unsafe { pigra_cref_v3d_csd_job_timedout(&mut job, batches, ext) } == 1;
+            let bank = ReadOnlyBank::new(HashMap::from([
+                (V3D_CSD_CURRENT_CFG4, batches),
+                (V3D_V7_CSD_EXT_STATUS, ext),
+            ]));
             let mirror = !progress.progressed(ProgressSnapshot::read_csd(&bank));
             (upstream, mirror)
         })
         .unzip()
 }
 
-/// A dispatch that has not finished one batch when its first period ends is
-/// reset at that expiry, not one period later.
+/// A dispatch that started no batch and allocated no supergroup ID when its
+/// first period ends is reset at that expiry, not one period later.
 #[test]
-fn csd_hung_in_its_first_batch_resets_at_the_first_expiry() {
-    let (upstream, mirror) = csd_verdicts(7, &[7, 7]);
+fn csd_that_started_nothing_resets_at_the_first_expiry() {
+    let (upstream, mirror) = csd_verdicts(7, &[(7, 0), (7, 0)]);
     assert_eq!(upstream, [true, true]);
+    assert_eq!(mirror, upstream);
+}
+
+/// The last batch has started, so CFG4 stands still: every supergroup that
+/// completes is progress, and the job is reset once none does.
+#[test]
+fn csd_that_only_releases_supergroups_is_not_reset() {
+    let (upstream, mirror) = csd_verdicts(
+        7,
+        &[
+            (0, ext_status(16)),
+            (0, ext_status(9)),
+            (0, ext_status(1)),
+            (0, ext_status(1)),
+        ],
+    );
+    assert_eq!(upstream, [false, false, false, true]);
     assert_eq!(mirror, upstream);
 }
 
 /// A dispatch that finished batches is not reset, down to the last one.
 #[test]
 fn csd_that_moves_is_never_reset() {
-    let (upstream, mirror) = csd_verdicts(7, &[5, 3, 0]);
+    let (upstream, mirror) = csd_verdicts(7, &[(5, 0), (3, 0), (0, 0)]);
     assert_eq!(upstream, [false, false, false]);
     assert_eq!(mirror, upstream);
 }
 
 proptest! {
     /// Any expiry sequence gives upstream's verdicts. Small values make equal
-    /// neighbours, and `cfg4` itself, frequent.
+    /// neighbours, and `cfg4` itself, frequent; bits outside the count's field
+    /// are noise both sides must ignore.
     #[test]
     fn csd_verdict_sequence_parity(
         cfg4 in 0u32..4,
-        batches in proptest::collection::vec(0u32..4, 1..8),
+        expiries in proptest::collection::vec(
+            (0u32..4, 0u32..3, any::<u32>()).prop_map(|(batches, ids, noise)| {
+                (batches, ext_status(ids) | (noise & !ext_status(0x7f)))
+            }),
+            1..8,
+        ),
     ) {
-        let (upstream, mirror) = csd_verdicts(cfg4, &batches);
+        let (upstream, mirror) = csd_verdicts(cfg4, &expiries);
         prop_assert_eq!(mirror, upstream);
     }
 }

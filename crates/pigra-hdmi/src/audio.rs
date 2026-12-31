@@ -376,8 +376,9 @@ pub fn shutdown<H: MmioBank, C: MmioBank, L: HwLock>(
         layout.mai_ctl,
         mai_ctl::DLATE | mai_ctl::ERRORE | mai_ctl::ERRORF,
     );
-    // vc4_hdmi_audio_reset: stop_packet(AUDIO, poll = false) (:2044).
-    let stopped = stop_packet(core, lock, INFOFRAME_TYPE_AUDIO, false, 0);
+    // vc4_hdmi_audio_reset: stop_packet(AUDIO, poll = false) (:2044), so
+    // the wait is not called.
+    let stopped = stop_packet(core, lock, INFOFRAME_TYPE_AUDIO, false, |_| false);
     hd.write32(layout.mai_ctl, mai_ctl::RESET); // vc4_hdmi.c:2050
     hd.write32(layout.mai_ctl, mai_ctl::ERRORF); // vc4_hdmi.c:2051
     hd.write32(layout.mai_ctl, mai_ctl::FLUSH); // vc4_hdmi.c:2052
@@ -1096,8 +1097,7 @@ mod tests {
                 &crate::infoframe::Unlocked,
                 0x84,
                 &buf,
-                10,
-                10,
+                |cond: &mut dyn FnMut() -> bool| cond(),
                 || {},
             )
             .unwrap();

@@ -29,6 +29,7 @@ pub mod cob;
 pub mod colour;
 pub mod csc;
 pub mod dlist;
+pub mod dlist_pool;
 pub mod dlist_ram;
 pub mod error;
 pub mod flush;

@@ -726,7 +726,7 @@ unsafe extern "C" {
 //
 // From `cref/v3d_clean_timeout.c`: `v3d_clean_caches` (v3d_gem.c:214-248) over a
 // recording bank with one register, and the progress test of a CSD job
-// (v3d_sched.c:371, :777-794). Compared by
+// (v3d_sched.c:371, :777-794, with mainline commit d0734ce1015e). Compared by
 // `crates/pigra-drm/tests/clean_timeout_parity.rs`.
 
 /// The recording bank of [`pigra_cref_v3d_clean_caches`]; the C
@@ -763,9 +763,10 @@ pub struct CrefCsdJob {
     /// `args.cfg[4]`: the batches the dispatch was queued with.
     pub cfg4: u32,
     pub timedout_batches: u32,
+    pub timedout_sg_ids: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<CrefCsdJob>() == 8);
+const _: () = assert!(core::mem::size_of::<CrefCsdJob>() == 12);
 
 unsafe extern "C" {
     /// `v3d_clean_caches` (v3d_gem.c:214-248); each wait evaluates its
@@ -775,18 +776,24 @@ unsafe extern "C" {
     /// `c` must point to a valid `CrefClean`.
     pub fn pigra_cref_v3d_clean_caches(c: *mut CrefClean, max_iters: u32);
 
-    /// The snapshot assignment of `v3d_csd_job_run` (v3d_sched.c:371).
+    /// The snapshot assignments of `v3d_csd_job_run` (v3d_sched.c:371 and
+    /// d0734ce1015e).
     ///
     /// # Safety
     /// `job` must point to a valid `CrefCsdJob`.
     pub fn pigra_cref_v3d_csd_job_run(job: *mut CrefCsdJob);
 
-    /// `v3d_csd_job_timedout` (v3d_sched.c:777-794) with `batches` read from
-    /// CSD_CURRENT_CFG4: 1 for the GPU reset, 0 for NO_HANG.
+    /// `v3d_csd_job_timedout` (v3d_sched.c:777-794, d0734ce1015e) with
+    /// `batches` read from CSD_CURRENT_CFG4 and `ext_status` from
+    /// CSD_EXT_STATUS: 1 for the GPU reset, 0 for NO_HANG.
     ///
     /// # Safety
     /// `job` must point to a valid `CrefCsdJob`.
-    pub fn pigra_cref_v3d_csd_job_timedout(job: *mut CrefCsdJob, batches: u32) -> u32;
+    pub fn pigra_cref_v3d_csd_job_timedout(
+        job: *mut CrefCsdJob,
+        batches: u32,
+        ext_status: u32,
+    ) -> u32;
 }
 
 // ---------------------------------------------------------------------------

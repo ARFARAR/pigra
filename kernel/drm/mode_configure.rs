@@ -29,6 +29,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::error::code::{EIO, ENODEV};
 use kernel::error::Error;
 use kernel::prelude::*;
+use kernel::time::delay::fsleep;
+use kernel::time::{Delta, Instant, Monotonic};
 
 use crate::mirror::{pigra_hdmi, pigra_hvs, pigra_pv};
 use crate::mmio_adapter::RawPtrBank;
@@ -44,16 +46,44 @@ const DRM_MODE_FLAG_INTERLACE: u32 = 1 << 4;
 /// and `bcm2712_pv1_data` (:1352).
 const PV0_FIFO_DEPTH: u32 = 64;
 
-/// Loop bound for `pigra_hdmi::mode_set::recenter_fifo`, the 1 ms `wait_for` of
-/// `vc4_hdmi_recenter_fifo` (vc4_hdmi.c:1476-1477). It polls without a delay, and
-/// the operation completes in microseconds.
-const RECENTER_MAX_ITERS: u32 = 10_000;
+/// The pauses between two reads of a [`wait_for`]: the `Wmin` and `Wmax` of upstream's
+/// (vc4_drv.h:1020).
+const WAIT_FOR_SLEEP_MIN: Delta = Delta::from_micros(10);
+const WAIT_FOR_SLEEP_MAX: Delta = Delta::from_micros(1000);
+
+/// `wait_for` (vc4_drv.h:994-1020): calls `cond` until it is true, or once more after
+/// `limit` has passed, and returns whether it was true. The first call comes before
+/// any pause; each pause is twice the one before, up to [`WAIT_FOR_SLEEP_MAX`].
+/// `fsleep` stands for upstream's `usleep_range`, except that its first pause, of
+/// 10 us, is a `udelay` (include/linux/delay.h:132-133). May sleep.
+fn wait_for(limit: Delta, cond: &mut dyn FnMut() -> bool) -> bool {
+    kernel::task::might_sleep();
+    let start = Instant::<Monotonic>::now();
+    let mut pause = WAIT_FOR_SLEEP_MIN;
+    loop {
+        // Read the clock first, so that the last call of `cond` follows the limit.
+        let expired = start.elapsed() > limit;
+        if cond() {
+            return true;
+        }
+        if expired {
+            return false;
+        }
+        fsleep(pause);
+        if pause < WAIT_FOR_SLEEP_MAX {
+            pause *= 2;
+        }
+    }
+}
+
+/// The `wait_for` of `vc4_hdmi_recenter_fifo` (vc4_hdmi.c:1476).
+const RECENTER_WAIT: Delta = Delta::from_millis(1);
 
 /// The `usleep_range(1000, 1100)` between the two `FIFO_CTL` pulse pairs of
 /// `vc4_hdmi_recenter_fifo` (vc4_hdmi.c:1465). Rust has no `usleep_range` binding;
 /// `fsleep` (rust/kernel/time/delay.rs:32) with the range's lower bound sleeps at
 /// least as long (`usleep_range(1000, 1250)`, include/linux/delay.h:129-137).
-const RECENTER_SETTLE: kernel::time::Delta = kernel::time::Delta::from_micros(1000);
+const RECENTER_SETTLE: Delta = Delta::from_micros(1000);
 
 /// The `mdelay(1)` of `vc4_hdmi_encoder_post_crtc_disable` (vc4_hdmi.c:916), after
 /// the RAM_PACKET_CONFIG and VID_CTL writes. `mdelay` of a constant up to
@@ -433,11 +463,9 @@ pub extern "C" fn pigra_drm_hdmi_count_link_reset(instance: u32) {
     }
 }
 
-/// Poll budget of the two `RAM_PACKET_STATUS` waits in
-/// `pigra_hdmi::infoframe::write_infoframe`, upstream's 100 ms `wait_for`
-/// (vc4_hdmi.c:628-629 for the stop, :732-733 for the start). It polls without a
-/// delay, so the budget is generous.
-const INFOFRAME_MAX_ITERS: u32 = 100_000;
+/// The two `RAM_PACKET_STATUS` waits of an InfoFrame, `wait_for(…, 100)`
+/// (vc4_hdmi.c:628 for the stop, :732 for the start).
+const INFOFRAME_WAIT: Delta = Delta::from_millis(100);
 
 /// Errno for a mirror error on the InfoFrame path, as upstream returns for the same
 /// condition.
@@ -449,8 +477,8 @@ fn infoframe_errno(e: pigra_hdmi::HdmiError) -> c_int {
         // `len > VC4_HDMI_PACKET_SIZE` (31): -ENOMEM (vc4_hdmi.c:683-685).
         HdmiError::InfoframeTooLong { .. } => ENOMEM.to_errno(),
         // `wait_for()`: -ETIMEDOUT (vc4_hdmi.c:628-629, :732-733).
-        HdmiError::TimeoutWaitingForPacketStop { .. }
-        | HdmiError::TimeoutWaitingForPacketStart { .. } => ETIMEDOUT.to_errno(),
+        HdmiError::TimeoutWaitingForPacketStop
+        | HdmiError::TimeoutWaitingForPacketStart => ETIMEDOUT.to_errno(),
         HdmiError::InvalidInfoframeType { .. } => EINVAL.to_errno(),
         // No other variant is produced by the InfoFrame mirror.
         _ => EIO.to_errno(),
@@ -538,8 +566,7 @@ pub unsafe extern "C" fn pigra_drm_hdmi_write_infoframe(
                     &crate::hdmi_pm::DevHwLock(instance),
                     type_byte,
                     payload,
-                    INFOFRAME_MAX_ITERS,
-                    INFOFRAME_MAX_ITERS,
+                    |cond: &mut dyn FnMut() -> bool| wait_for(INFOFRAME_WAIT, cond),
                     on_ram_off,
                 ) {
                     Ok(()) => 0,
@@ -584,7 +611,7 @@ pub unsafe extern "C" fn pigra_drm_hdmi_clear_infoframe(instance: u32, type_byte
                 &core_bank,
                 &crate::hdmi_pm::DevHwLock(instance),
                 type_byte,
-                INFOFRAME_MAX_ITERS,
+                |cond| wait_for(INFOFRAME_WAIT, cond),
             )
             {
                 Ok(()) => 0,
@@ -729,13 +756,42 @@ fn fetch_hdmi_output_config(instance: usize) -> Result<HdmiOutputConfig, Error> 
 
 /// Iteration cap for `pigra_hvs::channel::stop_channel`'s wait for the DISABLED mode.
 /// The stop completes in microseconds; a timeout is logged and the disable goes on.
+/// Upstream reads the mode once (vc4_hvs.c:1599-1601; deviation DEV-145).
 const HVS_STOP_MAX_ITERS: u32 = 10_000;
 
-/// Iteration cap for `pigra_pv::runtime::disable`, which clears
-/// `PV_V_CONTROL.VIDEN` and polls it back to zero: the 1 ms `wait_for` of
-/// `vc4_crtc_disable` (vc4_crtc.c:531-533). It polls without a delay, so the cap is
-/// generous.
-const PV_DISABLE_MAX_ITERS: u32 = 10_000;
+/// Stops HVS channel `channel`: `vc4_hvs_stop_channel` (vc4_hvs.c:1607-1615). A channel
+/// that is not DISABLED after it is upstream's `WARN_ON_ONCE` (:1599-1601), and the
+/// caller goes on, as upstream's do. Every mirror of `vc4_crtc_disable` calls it.
+pub(crate) fn hvs_stop_channel(
+    hvs_bank: &impl crate::pigra_asm::MmioBank,
+    stepping: pigra_hvs::probe::Stepping,
+    channel: usize,
+) {
+    if let Err(e) =
+        pigra_hvs::channel::stop_channel(hvs_bank, stepping, channel, HVS_STOP_MAX_ITERS)
+    {
+        kernel::do_once_lite! {
+            pr_warn!("pigra-drm: HVS stop_channel(ch{}) failed: {:?}\n", channel, e);
+            kernel::warn_on!(true);
+        }
+    }
+}
+
+/// The `wait_for` of `vc4_crtc_disable` for `PV_V_CONTROL.VIDEN` (vc4_crtc.c:533).
+const VIDEN_WAIT: Delta = Delta::from_millis(1);
+
+/// Clears `PV_V_CONTROL.VIDEN` of pixelvalve `instance` and waits until it reads back
+/// as clear (vc4_crtc.c:531-533). A timeout is upstream's `WARN_ONCE` (:534), and the
+/// caller goes on: the PV reset that follows is what stops such a PV. Every mirror of
+/// `vc4_crtc_disable` calls it. May sleep.
+pub(crate) fn pv_disable(pv_bank: &impl crate::pigra_asm::MmioBank, instance: usize) {
+    if pigra_pv::runtime::disable(pv_bank, |cond| wait_for(VIDEN_WAIT, cond)).is_err() {
+        kernel::do_once_lite! {
+            pr_warn!("pigra-drm: PV{}: timeout waiting for !PV_VCONTROL_VIDEN\n", instance);
+            kernel::warn_on!(true);
+        }
+    }
+}
 
 /// `mdelay(20)` of `vc4_crtc_disable` between the VIDEN clear and the PV reset
 /// (vc4_crtc.c:552), against a pixel stuck in the FIFO between PV and HDMI.
@@ -745,7 +801,7 @@ const PV_STUCK_PIXEL_DELAY_MS: u32 = 20;
 /// include/linux/delay.h:32), so `mdelay(20)` busy-waits 20 times `udelay(1000)`
 /// (:46-48). Rust has no `mdelay`, and its `udelay` takes at most `MAX_UDELAY_MS`
 /// (rust/kernel/time/delay.rs:69-80).
-const MDELAY_STEP: kernel::time::Delta = kernel::time::Delta::from_millis(1);
+const MDELAY_STEP: Delta = Delta::from_millis(1);
 
 /// The stuck-pixel guard of `vc4_crtc_disable` (vc4_crtc.c:552), a busy-wait as
 /// upstream's: "Timing is fairly sensitive here, so mdelay is the safest approach"
@@ -758,20 +814,21 @@ pub(crate) fn pv_stuck_pixel_guard() {
 }
 
 /// Mirror of `require_hvs_enabled` (vc4_crtc.c:506-515), GEN_6 arm (:511-512): a
-/// warning when `SCALER6_CONTROL.HVS_EN` is clear. Upstream calls it first in
+/// `WARN_ON_ONCE` when `SCALER6_CONTROL.HVS_EN` is clear. Upstream calls it first in
 /// `vc4_crtc_atomic_disable` (:655) and `vc4_crtc_atomic_enable` (:689). It only
-/// reports, as upstream: stopping a disable would leave the PV scanning. Logged on
-/// every hit, not once, since a modeset is rare.
+/// reports, as upstream: stopping a disable would leave the PV scanning.
 fn require_hvs_enabled(hvs_bank: &RawPtrBank) {
     if !pigra_hvs::read_control(hvs_bank).hvs_en {
-        pr_warn!("pigra-drm: SCALER6_CONTROL.HVS_EN clear on a CRTC enable/disable (vc4_crtc.c:512)\n");
+        kernel::do_once_lite! {
+            pr_warn!("pigra-drm: SCALER6_CONTROL.HVS_EN clear on a CRTC enable/disable\n");
+            kernel::warn_on!(true);
+        }
     }
 }
 
-/// Iteration cap for the HDMI_ACTIVE poll of `pigra_hdmi::runtime::post_crtc_enable`,
-/// upstream's 1000 ms `wait_for` (vc4_hdmi.c:1674-1675). It polls without a delay, so
-/// the cap is generous.
-const POST_ENABLE_MAX_ITERS: u32 = 1_000_000;
+/// The `HDMI_ACTIVE` waits of `vc4_hdmi_encoder_post_crtc_enable`, `wait_for(…, 1000)`
+/// (vc4_hdmi.c:1674, :1685).
+const HDMI_ACTIVE_WAIT: Delta = Delta::from_millis(1000);
 
 // The HDMI runtime-PM references are `crate::hdmi_pm`'s: the output's, from
 // `pre_crtc_configure` (vc4_hdmi.c:1504) to `post_crtc_powerdown` (:964), and the
@@ -906,7 +963,8 @@ fn configure_mode_inner(
 
     // A head without an HDMI device has no runtime PM, so nothing would turn its HSM
     // on: refuse its modeset. vc4 has no such head at all (deviation DEV-73, deviation
-    // DEV-100). Its connector reports disconnected.
+    // DEV-100). `pigra_encoder_atomic_check` has refused such a commit already, so
+    // this only keeps the registers safe.
     if !crate::hdmi_pm::has_device(instance) {
         pr_err!("pigra-drm: configure_mode(inst={}) refused: HDMI{} has no device (no runtime PM)\n", instance, instance);
         return Err(ENODEV);
@@ -1060,15 +1118,7 @@ fn configure_mode_inner(
 
         // Step D2: clear VIDEN (vc4_crtc.c:531-534).
         pr_verbose!("pigra-drm: configure_mode step D2 pv::disable\n");
-        if let Err(e) = pv_runtime::disable(&pv_bank, PV_DISABLE_MAX_ITERS) {
-            // vc4_crtc.c:534 warns on the timeout and goes on; the PV reset below (D3)
-            // is the recovery upstream relies on.
-            pr_warn!(
-                "pigra-drm: configure_mode step D2 pv::disable(instance {}) failed: {:?}\n",
-                instance,
-                e,
-            );
-        }
+        pv_disable(&pv_bank, instance);
 
         // Step D2b: the delay between the VIDEN clear and the PV reset, vc4_crtc.c:552.
         pv_stuck_pixel_guard();
@@ -1086,16 +1136,7 @@ fn configure_mode_inner(
         // Step D0: HVS stop (vc4_crtc.c:558, vc4_hvs_stop_channel, vc4_hvs.c:1607-1615,
         // __vc6_hvs_stop_channel, :1579-1605).
         pr_verbose!("pigra-drm: configure_mode step D0 hvs stop_channel\n");
-        if let Err(e) = hvs_channel::stop_channel(&hvs_bank, stepping, channel_idx, HVS_STOP_MAX_ITERS)
-        {
-            // `__vc6_hvs_stop_channel` only warns when the mode is not DISABLED
-            // (vc4_hvs.c:1599-1601), and `vc4_crtc_disable` runs on.
-            pr_warn!(
-                "pigra-drm: configure_mode step D0 stop_channel(ch{}) failed: {:?}\n",
-                channel_idx,
-                e,
-            );
-        }
+        hvs_stop_channel(&hvs_bank, stepping, channel_idx);
 
         // Step D4: BLANKPIX, PHY off, BVB rate floor to 0 (post_crtc_powerdown,
         // vc4_hdmi.c:936-970). Its put is `_ablation_pm`'s drop.
@@ -1120,27 +1161,6 @@ fn configure_mode_inner(
     //    pre_crtc_configure (clocks, PHY, timings), config_pv, PV_CONTROL.EN,
     //    pre_crtc_enable (CSC, HDMI FIFO_CTL), PV_V_CONTROL.VIDEN, post_crtc_enable
     //    (with recenter_fifo).
-
-    // Step R0m: output mux of channel 1. Upstream runs `vc6_hvs_pv_muxing_commit`
-    // (vc4_kms.c:350-396) from its commit tail (:520), after
-    // `drm_atomic_helper_commit_modeset_disables` (:503) and before
-    // `drm_atomic_helper_commit_modeset_enables` (:532): after `crtc_disable_inner`,
-    // before the channel init. It touches only a CRTC with `assigned_channel == 1`
-    // (:370-371), here instance 1, whose encoder is HDMI1, so `mux = 0` (:376-378).
-    //
-    // Without this write the mux is what the firmware or another driver left; with
-    // `mux = 2` channel 1 feeds the transposer (:380-382) and HDMI1 shows nothing,
-    // without an error.
-    if channel_idx == 1 {
-        pr_verbose!(
-            "pigra-drm: configure_mode step R0m hvs DSP1_TARGET=HDMI1 (inst={})\n",
-            instance,
-        );
-        pigra_hvs::init::set_dsp1_target(
-            &hvs_bank,
-            crate::pigra_regs::hvs::control::DSP1_TARGET_HDMI1,
-        );
-    }
 
     // Step R0: HVS channel init, vc4_hvs_atomic_enable (vc4_crtc.c:696), before
     // pre_crtc_configure (:698-699: runtime-PM get, clock rates, BVB, PHY).
@@ -1201,6 +1221,8 @@ fn configure_mode_inner(
     // `post_crtc_powerdown` (:964). An error of the clock steps puts it again (:1594);
     // a later error leaves it to the disable.
     pr_verbose!("pigra-drm: configure_mode step E0 pre_crtc_configure runtime-PM get (inst={})\n", instance);
+    // Upstream's hooks return nothing and the PV is programmed all the same
+    // (deviation DEV-142).
     crate::hdmi_pm::output_get(instance)?;
     let pre_crtc_configure_clocks = || -> Result<(), Error> {
         // SAFETY: hsm_clk and bvb_clk are non-null (checked above), and the driver data
@@ -1403,9 +1425,10 @@ fn configure_mode_inner(
     pv_runtime::enable_video(&pv_bank);
 
     // Step R7: post_crtc_enable (vc4_hdmi.c:1651-1689): VID_CTL, SCHEDULER_CONTROL,
-    // the HDMI_ACTIVE wait.
+    // the HDMI_ACTIVE wait. A missed HDMI_ACTIVE is a warning upstream (:1676, :1687),
+    // and the FIFO recenter runs all the same (:1702).
     pr_verbose!("pigra-drm: configure_mode step R7 hdmi post_crtc_enable (inst={})\n", instance);
-    hdmi_runtime::post_crtc_enable(
+    if let Err(e) = hdmi_runtime::post_crtc_enable(
         &core_bank,
         &hd_bank,
         hd_layout,
@@ -1415,27 +1438,29 @@ fn configure_mode_inner(
             // `display->is_hdmi` (vc4_hdmi.c:1639, :1667): the EDID-parsed
             // `connector->display_info.is_hdmi`, taken with the connector state.
             is_hdmi: out_cfg.is_hdmi,
-            max_iters_active_wait: POST_ENABLE_MAX_ITERS,
         },
-    )
-    .map_err(|_| EIO)?;
+        |cond| wait_for(HDMI_ACTIVE_WAIT, cond),
+    ) {
+        pr_warn!("pigra-drm: HDMI{} post_crtc_enable: {:?}, going on\n", instance, e);
+    }
 
     // The InfoFrames (vc4_hdmi.c:1699) are written by `pigra_encoder_atomic_enable`
     // (modeset_shim.c), the first enable hook that is handed the atomic commit, through
     // `pigra_drm_hdmi_write_infoframe` above. See the deviation note there.
 
     // Step R8: recenter_fifo at the end of post_crtc_enable, after HDMI_ACTIVE
-    // (vc4_hdmi.c:1702).
+    // (vc4_hdmi.c:1702). A timeout is a warning upstream (:1478).
     pr_verbose!(
         "pigra-drm: configure_mode step R8 recenter_fifo (after HDMI active) (inst={})\n",
         instance,
     );
-    mode_set::recenter_fifo(
+    if let Err(e) = mode_set::recenter_fifo(
         &core_bank,
-        || kernel::time::delay::fsleep(RECENTER_SETTLE),
-        RECENTER_MAX_ITERS,
-    )
-    .map_err(|_| EIO)?;
+        || fsleep(RECENTER_SETTLE),
+        |cond| wait_for(RECENTER_WAIT, cond),
+    ) {
+        pr_warn!("pigra-drm: HDMI{} recenter_fifo: {:?}, going on\n", instance, e);
+    }
 
     // No `PV_INTEN` or `PV_INTSTAT` write here, as `vc4_crtc_atomic_enable` makes none:
     // the bind pair (vc4_crtc.c:1550-1551) is probe's (`irq_handler::pv_bind_clear`),
@@ -1732,9 +1757,8 @@ pub(crate) fn hdmi_post_crtc_powerdown_at_boot(instance: usize) -> Result<(), Er
 /// encoder hooks, then `vc4_hvs_atomic_disable` (:662). `drm_crtc_vblank_off` (:658),
 /// the event send (:668) and the closing `msleep(20)` (:669) are the caller's.
 ///
-/// Every hardware step that can fail is logged and the sequence goes on, as upstream:
-/// `vc4_crtc_disable` warns on the VIDEN timeout (:534), `__vc6_hvs_stop_channel` only
-/// warns (vc4_hvs.c:1599-1601).
+/// A hardware step that fails warns once and the sequence goes on, as upstream
+/// ([`pv_disable`], [`hvs_stop_channel`]).
 ///
 /// The runtime-PM reference is the one the output took in `pre_crtc_configure`
 /// (vc4_hdmi.c:1504), put by the powerdown (vc4_hdmi.c:964). deviation DEV-120: a disable whose
@@ -1808,10 +1832,8 @@ fn crtc_disable_inner(instance: usize) -> Result<(), Error> {
     // vc4_crtc.c:655.
     require_hvs_enabled(&hvs_bank);
 
-    // vc4_crtc.c:531-534: `PV_V_CONTROL &= ~VIDEN`, poll, warn on a timeout.
-    if let Err(e) = pigra_pv::runtime::disable(&pv_bank, PV_DISABLE_MAX_ITERS) {
-        pr_warn!("pigra-drm: crtc_disable(inst={}) pv::disable failed: {:?}\n", instance, e);
-    }
+    // vc4_crtc.c:531-534.
+    pv_disable(&pv_bank, instance);
 
     // vc4_crtc.c:552.
     pv_stuck_pixel_guard();
@@ -1824,11 +1846,7 @@ fn crtc_disable_inner(instance: usize) -> Result<(), Error> {
     pigra_pv::reset::pixelvalve_reset(&pv_bank);
 
     // vc4_crtc.c:558, vc4_hvs_stop_channel (vc4_hvs.c:1607-1615).
-    if let Err(e) =
-        pigra_hvs::channel::stop_channel(&hvs_bank, stepping, channel_idx, HVS_STOP_MAX_ITERS)
-    {
-        pr_warn!("pigra-drm: crtc_disable stop_channel(ch{}) failed: {:?}\n", channel_idx, e);
-    }
+    hvs_stop_channel(&hvs_bank, stepping, channel_idx);
 
     // vc4_crtc.c:560-561, vc4_hdmi_encoder_post_crtc_powerdown (vc4_hdmi.c:936-970),
     // with the output's put (:964), whose runtime suspend writes
@@ -1840,15 +1858,7 @@ fn crtc_disable_inner(instance: usize) -> Result<(), Error> {
 
     // vc4_crtc.c:662, vc4_hvs_atomic_disable (vc4_hvs.c:1777-1793): upstream stops the
     // channel a second time; on a stopped channel this does nothing (:1590-1591).
-    if let Err(e) =
-        pigra_hvs::channel::stop_channel(&hvs_bank, stepping, channel_idx, HVS_STOP_MAX_ITERS)
-    {
-        pr_warn!(
-            "pigra-drm: crtc_disable hvs_atomic_disable(ch{}) failed: {:?}\n",
-            channel_idx,
-            e,
-        );
-    }
+    hvs_stop_channel(&hvs_bank, stepping, channel_idx);
 
     // `vc4_crtc_send_vblank` and `msleep(20)` (vc4_crtc.c:668-669) follow in
     // `pigra_pipe_disable` (modeset_shim.c).

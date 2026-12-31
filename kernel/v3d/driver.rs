@@ -22,6 +22,7 @@ use kernel::sync::{Arc, Mutex, SpinLockIrq, new_mutex, new_spinlock_irq};
 
 use crate::bank::{
     CoreDevres, HubDevres, SmsDevres, handle_core_irq, handle_hub_irq, probe_v3d_info,
+    read_hub_mmu_violation,
 };
 use crate::drm::{PigraV3dBind, PigraV3dData, PigraV3dDriver};
 use crate::mirror::irq::{CoreIrqEvents, HubIrqEvents};
@@ -170,6 +171,12 @@ unsafe extern "C" {
         dev: *mut bindings::device,
         err: core::ffi::c_int,
     ) -> core::ffi::c_int;
+    /// Probe only: reserves the hub, core0 and sms register ranges for this
+    /// bind, as upstream's `map_regs` does before it maps them. 0, or the
+    /// negative errno probe must fail with (already logged).
+    // `improper_ctypes`: as at `pigra_v3d_reset_get` above.
+    #[allow(improper_ctypes)]
+    pub(crate) fn pigra_v3d_request_regs(dev: *mut bindings::device) -> core::ffi::c_int;
     /// Every GPU reset (`crate::drm::recovery_reset_with_mmu`, upstream
     /// `v3d_reset_v3d`, `v3d_gem.c:106`). Process context, never under
     /// `Devres::try_access` (`reset_shim.c` header).
@@ -671,7 +678,7 @@ fn events_any(e: &CoreIrqEvents) -> bool {
 
 /// Returns `true` if any hub IRQ event flag is set.
 fn hub_events_any(e: &HubIrqEvents) -> bool {
-    e.tfu_done || e.gmp_violation_v7 || e.mmu.is_some()
+    e.tfu_done || e.gmp_violation_v7 || e.mmu.any()
 }
 
 // The handler holds the bind's `&'b Device<Bound>` itself
@@ -708,6 +715,23 @@ impl irq::Handler for CoreIrqHandler<'_> {
                 let pctr_ptr = pctr.as_ref().map_or(core::ptr::null_mut(), |p| {
                     core::ptr::from_ref(p).cast_mut().cast::<core::ffi::c_void>()
                 });
+                // V3D binner OOM first, as upstream `v3d_irq` (v3d_irq.c:117-125):
+                // defer chunk-allocation to process context (schedule_work).
+                // Enqueue is idempotent (workqueue dedups by work_struct
+                // pointer); safe to invoke from hard-IRQ context.
+                if events.out_of_memory {
+                    match overflow_system_queue().enqueue(self.overflow.clone()) {
+                        Ok(()) => {}
+                        // Already pending and not yet running: that run
+                        // serves this OOM too. Upstream discards
+                        // `schedule_work`'s identical `false` return
+                        // (`v3d_irq.c:123`). The returned clone is not the
+                        // last reference (`self.overflow` holds one), so
+                        // dropping it here frees nothing in hard IRQ.
+                        Err(_already_queued) => {}
+                    }
+                    CORE_IRQ_OOM.fetch_add(1, Ordering::Relaxed);
+                }
                 // Signal the running bin / render job's hardware fence
                 // (upstream `v3d_irq` calls `v3d_irq_signal_fence`,
                 // v3d_irq.c:127-135); the scheduler then signals the job's
@@ -723,23 +747,6 @@ impl irq::Handler for CoreIrqHandler<'_> {
                 if events.render_done {
                     unsafe { crate::drm::pigra_v3d_sched_irq_done(crate::drm::V3D_QUEUE_RENDER_SCHED, pctr_ptr) };
                     CORE_IRQ_RENDER.fetch_add(1, Ordering::Relaxed);
-                }
-                // V3D binner OOM: defer chunk-allocation to process context.
-                // Mirrors upstream v3d_irq.c:123 (schedule_work in v3d_irq).
-                // Enqueue is idempotent (workqueue dedups by work_struct
-                // pointer); safe to invoke from hard-IRQ context.
-                if events.out_of_memory {
-                    match overflow_system_queue().enqueue(self.overflow.clone()) {
-                        Ok(()) => {}
-                        // Already pending and not yet running: that run
-                        // serves this OOM too. Upstream discards
-                        // `schedule_work`'s identical `false` return
-                        // (`v3d_irq.c:123`). The returned clone is not the
-                        // last reference (`self.overflow` holds one), so
-                        // dropping it here frees nothing in hard IRQ.
-                        Err(_already_queued) => {}
-                    }
-                    CORE_IRQ_OOM.fetch_add(1, Ordering::Relaxed);
                 }
                 if events.csd_done {
                     // The running CSD job's hardware fence
@@ -889,7 +896,7 @@ pub(crate) fn drm_dbg(dev: &Device, args: core::fmt::Arguments<'_>) {
 impl irq::Handler for HubIrqHandler<'_> {
     fn handle(&self) -> IrqReturn {
         let dev = self.dev;
-        match handle_hub_irq(dev, &self.hub, self.va_width) {
+        match handle_hub_irq(dev, &self.hub) {
             Ok(events) if hub_events_any(&events) => {
                 if events.tfu_done {
                     // The running TFU job's hardware fence (upstream
@@ -910,14 +917,18 @@ impl irq::Handler for HubIrqHandler<'_> {
                         "pigra-v3d: first hub IRQ — tfu={} gmp_v7={} mmu={}\n",
                         events.tfu_done,
                         events.gmp_violation_v7,
-                        events.mmu.is_some(),
+                        events.mmu.any(),
                     );
                 }
                 // An MMU violation is only acked and reported: upstream
                 // `v3d_hub_irq` (7.2 `v3d_irq.c:174-240`) never schedules
                 // `overflow_mem_work`; the one `schedule_work` is the core
-                // `V3D_INT_OUTOMEM` arm (`:117-125`).
-                if let Some(ref mmu) = events.mmu {
+                // `V3D_INT_OUTOMEM` arm (`:117-125`). Its registers are read
+                // here, after the TFU fence, as upstream reads them.
+                let mmu = events.mmu.any().then(|| {
+                    read_hub_mmu_violation(dev, &self.hub, self.va_width, events.mmu)
+                });
+                if let Some(Ok(ref mmu)) = mmu {
                     // Every violation is counted under its client and
                     // reported in upstream's words at upstream's level (7.2
                     // `v3d_irq.c:231-239`, `drm_dbg`).
@@ -937,6 +948,14 @@ impl irq::Handler for HubIrqHandler<'_> {
             }
             _ => IrqReturn::None,
         }
+    }
+}
+
+/// The `fail:` arm of `v3d_irq_init` (v3d_irq.c:297-300) for a refused
+/// `request_irq`; quiet for -EPROBE_DEFER, as upstream's.
+fn irq_setup_failed(dev: &Device, e: &Error) {
+    if *e != EPROBE_DEFER {
+        dev_err!(dev, "IRQ setup failed: {}\n", e.to_errno());
     }
 }
 
@@ -1083,13 +1102,30 @@ impl platform::Driver for PigraV3dDriver {
             V3D_IOVA_ALLOC.snapshot_next(),
         );
 
+        // Reserve the three register ranges (upstream `map_regs`,
+        // v3d_drv.c:305-310: `devm_platform_ioremap_resource_byname` reserves
+        // and maps), then map them below. Not `iomap_exclusive_sized`: it
+        // reserves under the platform device's own resource, which for a
+        // device-tree device is not in `/proc/iomem`'s tree, and releases from
+        // the root, so the range would stay taken after the unbind.
+        // SAFETY: `Device<Core>` is `#[repr(transparent)]` over
+        // `Opaque<bindings::device>` (same cast as the stashes below); the
+        // device outlives this call. The shim logs its own failure.
+        let rc = unsafe {
+            pigra_v3d_request_regs(dev as *const Device<Core<'_>> as *mut bindings::device)
+        };
+        if rc != 0 {
+            return Err(Error::from_errno(rc));
+        }
+
         // Map all three MMIO banks. DT `reg-names = "hub", "core0", "sms"`:
-        // index 0 / 1 / 2 in declaration order.
-        let hub_req = pdev.io_request_by_index(0).ok_or(ENODEV)?;
+        // index 0 / 1 / 2 in declaration order. A missing one is upstream's
+        // -EINVAL (`devm_ioremap_resource`, lib/devres.c:134-137).
+        let hub_req = pdev.io_request_by_index(0).ok_or(EINVAL)?;
         // SZ_16K matches DT reg size 0x4000 for v3d hub/core
         let hub: Arc<HubDevres> = Arc::new(hub_req.iomap_sized::<SZ_16K>()?.into_devres()?, GFP_KERNEL)?;
 
-        let core_req = pdev.io_request_by_index(1).ok_or(ENODEV)?;
+        let core_req = pdev.io_request_by_index(1).ok_or(EINVAL)?;
         // SZ_16K matches DT reg size 0x4000 for v3d hub/core
         let core: Arc<CoreDevres> =
             Arc::new(core_req.iomap_sized::<SZ_16K>()?.into_devres()?, GFP_KERNEL)?;
@@ -1098,7 +1134,7 @@ impl platform::Driver for PigraV3dDriver {
         // (`runtime_ops::reset_sms`) read and write SMS_REE_CS through
         // `V3D_SMS_DEVRES`. The Devres action lives in the device's devres
         // list and tears down on unbind regardless of the Arc refcount.
-        let sms_req = pdev.io_request_by_index(2).ok_or(ENODEV)?;
+        let sms_req = pdev.io_request_by_index(2).ok_or(EINVAL)?;
         let sms: Arc<SmsDevres> =
             Arc::new(sms_req.iomap_sized::<{ crate::bank::SMS_REG_SIZE }>()?.into_devres()?, GFP_KERNEL)?;
 
@@ -1146,7 +1182,7 @@ impl platform::Driver for PigraV3dDriver {
         let rc = unsafe { pigra_v3d_devm_pm_runtime_enable(dev_raw_pm) };
         if rc != 0 {
             dev_err!(dev, "pigra-v3d: devm_pm_runtime_enable failed ({})\n", rc);
-            return Err(EIO);
+            return Err(Error::from_errno(rc));
         }
         // Install dev_pm_ops.runtime_resume/runtime_suspend callbacks on
         // dev->driver->pm. Mirrors upstream v3d_drv.c:496 (.pm = pm_ptr(...)).
@@ -1158,14 +1194,14 @@ impl platform::Driver for PigraV3dDriver {
         let rc = unsafe { pigra_v3d_install_pm_ops(dev_raw_pm) };
         if rc != 0 {
             dev_err!(dev, "pigra-v3d: pigra_v3d_install_pm_ops failed ({})\n", rc);
-            return Err(EIO);
+            return Err(Error::from_errno(rc));
         }
         dev_verbose!(dev, "pigra-v3d: dev_pm_ops callbacks registered\n");
 
         let rc = unsafe { pigra_v3d_pm_runtime_resume_and_get(dev_raw_pm) };
         if rc < 0 {
             dev_err!(dev, "pigra-v3d: pm_runtime_resume_and_get failed ({})\n", rc);
-            return Err(EIO);
+            return Err(Error::from_errno(rc));
         }
         // The usage count is held from here; a later failure must drop it
         // (upstream `goto runtime_pm_put`, v3d_drv.c:457-458).
@@ -1219,9 +1255,19 @@ impl platform::Driver for PigraV3dDriver {
         // `zeroed_slice` ORs in `__GFP_ZERO` (7.2 `rust/kernel/dma.rs:883-889`),
         // so both buffers start zeroed: every PTE is invalid.
         let pt_alloc =
-            Coherent::<u8>::zeroed_slice(bound, crate::pigra_regs::mmu::V3D_PT_BYTES, GFP_KERNEL)?;
+            Coherent::<u8>::zeroed_slice(bound, crate::pigra_regs::mmu::V3D_PT_BYTES, GFP_KERNEL)
+                .inspect_err(|_| {
+                    // v3d_gem.c:343-344.
+                    dev_err!(
+                        dev,
+                        "Failed to allocate page tables. Please ensure you have DMA enabled.\n"
+                    );
+                })?;
         let scratch_alloc =
-            Coherent::<u8>::zeroed_slice(bound, 4096, GFP_KERNEL)?;
+            Coherent::<u8>::zeroed_slice(bound, 4096, GFP_KERNEL).inspect_err(|_| {
+                // v3d_drv.c:380.
+                dev_err!(dev, "Failed to allocate MMU scratch page\n");
+            })?;
         // From here a failure frees them only after the teardown.
         let unwind = ProbeUnwindTables {
             unwind,
@@ -1284,7 +1330,8 @@ impl platform::Driver for PigraV3dDriver {
         // rust/kernel/drm/device.rs:489-495) and nothing reached userspace.
 
         // Register IRQ handlers. DT order: index 0 = hub (SPI 250),
-        // index 1 = core0 (SPI 249), as v3d_irq_init() (v3d_irq.c:267-290).
+        // index 1 = core0 (SPI 249), where v3d_irq_init() requests core 0 first
+        // (v3d_irq.c:267-290).
         let hub_irq_req = pdev.irq_by_index(0)?;
         let hub_irq_num = hub_irq_req.irq();
         let hub_for_handler = hub.clone();
@@ -1310,7 +1357,8 @@ impl platform::Driver for PigraV3dDriver {
                 )
             },
             GFP_KERNEL,
-        )?;
+        )
+        .inspect_err(|e| irq_setup_failed(dev, e))?;
 
         // Construct the binner-overflow work before the core IRQ handler, which
         // holds an Arc clone of it and enqueues it on every `V3D_INT_OUTOMEM`.
@@ -1337,7 +1385,8 @@ impl platform::Driver for PigraV3dDriver {
                 )
             },
             GFP_KERNEL,
-        )?;
+        )
+        .inspect_err(|e| irq_setup_failed(dev, e))?;
 
         // Both registrations succeeded: publish the numbers for
         // `synchronize_v3d_irqs` (upstream `v3d->irq[]`, 7.2 v3d_irq.c:262,270).

@@ -303,11 +303,10 @@ pub(crate) fn start<B: MmioBank>(bank: &B, pm: Option<ArcBorrow<'_, Perfmon>>) {
         return;
     }
     if st.active.is_some() {
-        let total = V3D_PERFMON_START_BUSY.fetch_add(1, Ordering::Relaxed) + 1;
-        kernel::pr_err_once!(
-            "pigra-v3d: perfmon start while another is armed: the cross-queue serialization did not drain it (upstream WARN_ON_ONCE, v3d_perfmon.c:283; total {})\n",
-            total,
-        );
+        V3D_PERFMON_START_BUSY.fetch_add(1, Ordering::Relaxed);
+        kernel::do_once_lite! {
+            kernel::warn_on!(true);
+        };
         return;
     }
     let Some(_pm_ref) = pm_if_active() else { return };

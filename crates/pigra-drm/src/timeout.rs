@@ -9,14 +9,18 @@
 //!   previous timeout, it stores the new pair and returns
 //!   `DRM_GPU_SCHED_STAT_NO_HANG` — the timer is re-armed instead of resetting.
 //! * `v3d_csd_job_timedout` (`:788-805`) does the same with
-//!   `V3D_CSD_CURRENT_CFG4` (remaining batches).
+//!   `V3D_CSD_CURRENT_CFG4` (remaining batches), and with the number of
+//!   supergroup IDs in `V3D_V7_CSD_EXT_STATUS`: once the last batch has started
+//!   CFG4 stands still, but each supergroup that completes releases its ID. The
+//!   second comparison is mainline commit d0734ce1015e, which 7.4 does not have
+//!   (deviation DEV-135).
 //!
 //! A CL job's stored snapshot starts at zero, because upstream's job structs
 //! are zero-allocated (`timedout_ctca`/`timedout_ctra`), so the first expiry of
 //! a CL that has started always reads as progress. A CSD job's starts at the
-//! batches it was queued with, stored by every run (7.4 `v3d_sched.c:371`), so
-//! a dispatch that has not finished one batch in its first period is reset at
-//! that expiry. This module holds the register reads, the pure comparison
+//! batches it was queued with and at zero supergroup IDs, stored by every run
+//! (7.4 `v3d_sched.c:371`, d0734ce1015e), so a dispatch that has started no
+//! batch and holds no ID in its first period is reset at that expiry. This module holds the register reads, the pure comparison
 //! ([`judge`]) and the snapshot a job keeps ([`JobProgress`]); the kernel
 //! wrapper judges it from the job's drm_sched timeout handler, whose
 //! scheduler re-arms the period on NO_HANG. The number of periods has no cap,
@@ -26,7 +30,10 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::pigra_asm::MmioBank;
-use crate::pigra_regs::csd::V3D_CSD_CURRENT_CFG4;
+use crate::pigra_regs::csd::{
+    V3D_CSD_CURRENT_CFG4, V3D_V7_CSD_EXT_STATUS, V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS_MASK,
+    V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS_SHIFT,
+};
 use crate::pigra_regs::ctl::cle::{V3D_CLE_CT0CA, V3D_CLE_CT0RA, V3D_CLE_CT1CA, V3D_CLE_CT1RA};
 
 /// Which control-list thread a CL job runs on — upstream `enum v3d_queue`
@@ -40,7 +47,7 @@ pub enum ClThread {
 }
 
 /// Hardware position of a job at one timeout: `(CTNCA, CTNRA)` for a CL job,
-/// `(CURRENT_CFG4, 0)` for a CSD job. `Default` is the all-zero value
+/// `(CURRENT_CFG4, allocated supergroup IDs)` for a CSD job. `Default` is the all-zero value
 /// upstream's zero-allocated job starts from.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ProgressSnapshot {
@@ -71,11 +78,15 @@ impl ProgressSnapshot {
         }
     }
 
-    /// Read `V3D_CSD_CURRENT_CFG4` (`v3d_sched.c:782`, V3D 7.1 offset).
+    /// Read `V3D_CSD_CURRENT_CFG4` (`v3d_sched.c:782`, V3D 7.1 offset), then the
+    /// count of `V3D_V7_CSD_EXT_STATUS` (`v3d_csd_job_timedout` of d0734ce1015e,
+    /// deviation DEV-135).
     pub fn read_csd<C: MmioBank>(core: &C) -> Self {
         Self {
             current: core.read32(V3D_CSD_CURRENT_CFG4),
-            ret: 0,
+            ret: (core.read32(V3D_V7_CSD_EXT_STATUS)
+                & V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS_MASK)
+                >> V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS_SHIFT,
         }
     }
 }
@@ -92,8 +103,8 @@ pub fn judge(prev: &mut ProgressSnapshot, cur: ProgressSnapshot) -> TimeoutVerdi
 }
 
 /// The snapshot a job keeps between its expiries — upstream's
-/// `timedout_ctca` / `timedout_ctra` / `timedout_batches`. `Default` is the
-/// zero-allocated job.
+/// `timedout_ctca` / `timedout_ctra` / `timedout_batches` / `timedout_sg_ids`.
+/// `Default` is the zero-allocated job.
 ///
 /// Atomic words: the scheduler arms the timeout before it calls the job's run,
 /// so nothing orders a CSD run's [`JobProgress::start_csd`] against a timeout
@@ -105,10 +116,12 @@ pub struct JobProgress {
 }
 
 impl JobProgress {
-    /// A CSD run stores the batches it queues (`args.cfg[4]`) as the snapshot
-    /// its first expiry compares against (7.4 `v3d_sched.c:371`).
+    /// A CSD run stores the batches it queues (`args.cfg[4]`) and zero
+    /// supergroup IDs as the snapshot its first expiry compares against
+    /// (7.4 `v3d_sched.c:371`; the zero is d0734ce1015e's).
     pub fn start_csd(&self, batches: u32) {
         self.current.store(batches, Ordering::Relaxed);
+        self.ret.store(0, Ordering::Relaxed);
     }
 
     /// [`judge`] `cur` against the stored snapshot and keep the new one:
@@ -177,14 +190,26 @@ mod tests {
     }
 
     /// A second run of a CSD job (a reset's resubmit) stores its batches
-    /// again: the snapshot of the first run's expiries does not survive.
+    /// again and counts from zero supergroup IDs: the snapshot of the first
+    /// run's expiries does not survive.
     #[test]
     fn csd_rerun_restarts_the_snapshot() {
         let progress = JobProgress::default();
         progress.start_csd(7);
-        assert!(progress.progressed(snap(5, 0)));
+        assert!(progress.progressed(snap(5, 3)));
         progress.start_csd(7);
         assert!(!progress.progressed(snap(7, 0)));
+    }
+
+    /// CFG4 stands still once the last batch has started: a changed count of
+    /// supergroup IDs alone is progress, and both equal is a hang.
+    #[test]
+    fn csd_changed_supergroup_count_is_progress() {
+        let progress = JobProgress::default();
+        progress.start_csd(7);
+        assert!(progress.progressed(snap(0, 16)));
+        assert!(progress.progressed(snap(0, 9)));
+        assert!(!progress.progressed(snap(0, 9)));
     }
 
     /// The CL reads hit CTNCA/CTNRA of the requested thread.
@@ -203,10 +228,13 @@ mod tests {
         );
     }
 
-    /// The CSD read is CURRENT_CFG4 only.
+    /// The CSD read is CURRENT_CFG4 and bits 9:3 of EXT_STATUS, no other bit.
     #[test]
-    fn read_csd_uses_current_cfg4() {
-        let bank = ReadOnlyBank::new(HashMap::from([(V3D_CSD_CURRENT_CFG4, 7)]));
-        assert_eq!(ProgressSnapshot::read_csd(&bank), snap(7, 0));
+    fn read_csd_uses_current_cfg4_and_the_supergroup_count() {
+        let bank = ReadOnlyBank::new(HashMap::from([
+            (V3D_CSD_CURRENT_CFG4, 7),
+            (0x00904, 0xffff_fc07 | (5 << 3)),
+        ]));
+        assert_eq!(ProgressSnapshot::read_csd(&bank), snap(7, 5));
     }
 }

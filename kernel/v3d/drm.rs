@@ -45,7 +45,9 @@ use kernel::sync::aref::ARef;
 use kernel::scatterlist;
 use kernel::uaccess::{UserPtr, UserSlice};
 
-use crate::bank::{CoreDevres, HubDevres, SmsDevres, V3dInfo};
+use crate::bank::{
+    CoreDevres, HubDevres, SmsDevres, V3dInfo, wait_for_100ms, wait_for_100ms_atomic,
+};
 use crate::mmio_adapter::{KernelBank, PctrBank};
 use crate::pigra_asm::MmioBank;
 
@@ -142,10 +144,10 @@ pub(crate) fn log_mmu_flush_timeout(dev: &kernel::device::Device, e: crate::v3d_
     }
 }
 
-/// Best-effort TLB flush after a PTE write or rollback. Uses `try_access()` so
-/// it works from non-Bound contexts (prime import callback). Logs on failure
-/// but does not propagate: a stale TLB entry produces a V3D page fault on
-/// first access, not a silent wrong result.
+/// Best-effort TLB flush after a PTE write or rollback. Sleeps while it waits,
+/// as upstream's: only from process context with no spinlock held, else
+/// [`flush_tlb_atomic`]. Logs on failure but does not propagate: a stale TLB
+/// entry produces a V3D page fault on first access, not a silent wrong result.
 ///
 /// This is the mirror of upstream's outer `v3d_mmu_flush_all` (7.2
 /// `v3d_mmu.c:70-82`), not of the `_locked` inner form: the outer one opens
@@ -164,6 +166,18 @@ pub(crate) fn log_mmu_flush_timeout(dev: &kernel::device::Device, e: crate::v3d_
 /// rewrites the page table ([`reprogram_mmu_after_reset_logged`], upstream
 /// `v3d_power.c:94`).
 pub(crate) fn flush_tlb_best_effort() {
+    flush_tlb(wait_for_100ms)
+}
+
+/// [`flush_tlb_best_effort`] under a spinlock: the binner OOM attach
+/// (`crate::overflow::OomAttach::attach`), whose two waits spin, each for the
+/// same 100 ms at most.
+pub(crate) fn flush_tlb_atomic() {
+    flush_tlb(wait_for_100ms_atomic)
+}
+
+/// The body of the two flushes above; `wait_for` is their only difference.
+fn flush_tlb(wait_for: impl FnMut(&mut dyn FnMut() -> bool) -> bool) {
     let dev_ptr = crate::driver::V3D_DEVICE_PTR.load(Ordering::Acquire);
     if dev_ptr.is_null() {
         // Before probe published it nothing is mapped through the MMU, and probe's own
@@ -194,10 +208,17 @@ pub(crate) fn flush_tlb_best_effort() {
     // SAFETY: the teardown clears and frees this static only when none of the
     // callers named above is left.
     let hub_arc: &Arc<HubDevres> = unsafe { &*raw_h };
-    if let Some(hub_acc) = hub_arc.try_access() {
+    // SAFETY: `dev_ptr` is non-null (checked above) and valid for the
+    // bound-device lifetime (`V3D_DEVICE_PTR`'s contract).
+    let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev_ptr) };
+    // SAFETY: the same contract: the device stays bound until the teardown has
+    // waited out every caller of this function. `access` takes no RCU read
+    // lock, under which the wait could not sleep.
+    let bound = unsafe { dev.as_bound() };
+    if let Ok(hub_acc) = hub_arc.access(bound) {
         let hub_bank = KernelBank::new(&*hub_acc);
-        if let Err(e) = crate::v3d_mmu::flush::flush_all(&hub_bank, PIGRA_V3D_RESET_MAX_ITERS) {
-            // `MmucFlushTimeout` / `TlbClearTimeout` = one of the two poll loops
+        if let Err(e) = crate::v3d_mmu::flush::flush_all(&hub_bank, wait_for) {
+            // `MmucFlushTimeout` / `TlbClearTimeout` = one of the two waits
             // never saw its bit clear. Upstream logs every one, twice:
             // `v3d_mmu_flush_all_locked`'s own line
             // ([`log_mmu_flush_timeout`]) and its callers'
@@ -211,9 +232,6 @@ pub(crate) fn flush_tlb_best_effort() {
             // also carries the multiplicity: field `V3D_TLB_FLUSH_TIMEOUT` on
             // the `submit_cl[#N]` line of the `counters` debugfs file.
             V3D_TLB_FLUSH_TIMEOUT.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: `dev_ptr` is non-null (checked above) and valid for the
-            // bound-device lifetime (`V3D_DEVICE_PTR`'s contract).
-            let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev_ptr) };
             log_mmu_flush_timeout(dev, e);
             dev_err!(dev, "[drm] *ERROR* MMU flush timeout\n");
         }
@@ -282,7 +300,7 @@ unsafe extern "C" fn pigra_v3d_prime_import_sg_table(
             let prime_in = V3D_BO_PRIME_IMPORTS.load(Ordering::Relaxed);
             let prime_out = V3D_BO_PRIME_FREES.load(Ordering::Relaxed);
             let live = alloc_n.saturating_sub(free_n) + prime_in.saturating_sub(prime_out);
-            pr_err!(
+            pr_verbose!(
                 "pigra-v3d: BO ENOSPC (prime_import iova num_pages={}) — alloc={} free={} live={} prime_in={} prime_out={} iova_hwm={} iova_cap={}\n",
                 num_pages as u64,
                 alloc_n,
@@ -901,6 +919,9 @@ unsafe extern "C" {
     /// The job's finished fence, borrowed (no reference): valid inside
     /// its own run.
     fn pigra_v3d_job_done_fence(job: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    /// `v3d_job_start_stats` of a hardware job, from its own run: opens the
+    /// interval its IRQ closes, or the shim, when the run returns an error.
+    fn pigra_v3d_job_start_run_stats(job: *mut core::ffi::c_void);
     /// The binner OOM work's attach under the BIN slot lock (1 attached).
     pub(crate) fn pigra_v3d_sched_bin_overflow(ctx: *mut core::ffi::c_void) -> core::ffi::c_int;
     /// Releases a job that was never pushed. Tolerates NULL.
@@ -2782,7 +2803,7 @@ fn csd_setup_jobs_and_bos(
     // `v3d_submit.c:545-552`), and it rejects an empty list:
     // `drm_warn(..., "Rendering requires BOs\n"); return -EINVAL;` (`:93-96`).
     if args.bo_handle_count == 0 {
-        pr_warn!("pigra-v3d: Rendering requires BOs\n");
+        dev_warn!(parent_dev(drm_dev), "[drm] Rendering requires BOs\n");
         return Err(EINVAL);
     }
     // `v3d_lookup_bos` (v3d_submit.c:87-103), as `submit_cl`: one
@@ -3758,12 +3779,6 @@ fn get_bo_offset(
     Ok(())
 }
 
-/// Iteration budget of the reset- and PM-path busy-polls (`sms::reset` in
-/// `runtime_ops::reset_sms`, `tee::*`, `cache::clean`, `gmp::idle_axi`, the
-/// MMU flush). Upstream bounds the same polls by time (`wait_for`,
-/// v3d_drv.h:589; 100 ms in `v3d_reset_sms`); here the bound is a number of
-/// register reads, so a stuck bit ends in a timeout error.
-pub(crate) const PIGRA_V3D_RESET_MAX_ITERS: u32 = 1_000_000;
 /// Timeout streaks: cleared by every successful `SUBMIT_CL`, printed as
 /// `consecutive=` on the bin / render timeout lines, gating nothing. No
 /// refusal state may outlive a timeout: as upstream, each one resets the GPU
@@ -4139,7 +4154,7 @@ pub(crate) fn reprogram_mmu_after_reset_logged(
         hub_bank,
         pt_dma,
         scratch_dma,
-        PIGRA_V3D_RESET_MAX_ITERS,
+        wait_for_100ms,
     ) {
         V3D_MMU_REPROGRAM_FAIL.fetch_add(1, Ordering::Relaxed);
         log_mmu_flush_timeout(dev, e);
@@ -4512,9 +4527,8 @@ fn submit_cl(
     if args.bo_handle_count == 0 {
         SUBMIT_CL_VALID_BO_COUNT.fetch_add(1, Ordering::Relaxed);
         maybe_dump_first_valid_reject(drm_dev, args, "BO_COUNT");
-        // `drm_warn(&job->v3d->drm, "Rendering requires BOs\n")`
-        // (v3d_submit.c:93-95), in the shape `csd_setup_jobs_and_bos` prints it.
-        pr_warn!("pigra-v3d: Rendering requires BOs\n");
+        // `drm_warn(&job->v3d->drm, ...)` (v3d_submit.c:93-95).
+        dev_warn!(parent_dev(drm_dev), "[drm] Rendering requires BOs\n");
         return Err(EINVAL);
     }
 
@@ -5493,7 +5507,7 @@ pub(crate) unsafe extern "C" fn pigra_v3d_rs_run(
     // NO_HANG without touching it (`pigra_v3d_rs_timedout`), its free comes
     // after the run.
     let r = match queue {
-        V3D_QUEUE_TFU_SCHED => tfu_arm(unsafe { &*rs.cast::<TfuRun>() }),
+        V3D_QUEUE_TFU_SCHED => tfu_arm(unsafe { &*rs.cast::<TfuRun>() }, job),
         V3D_QUEUE_BIN_SCHED => cl_bin_arm(unsafe { &*rs.cast::<ClBin>() }, job),
         V3D_QUEUE_RENDER_SCHED => cl_render_arm(unsafe { &*rs.cast::<ClRender>() }, job),
         V3D_QUEUE_CSD_SCHED => csd_run(unsafe { &*rs.cast::<CsdRun>() }, job),
@@ -5537,7 +5551,9 @@ pub(crate) unsafe extern "C" fn pigra_v3d_rs_csd_dispatches(rs: *mut core::ffi::
     true
 }
 
-fn tfu_arm(run: &TfuRun) -> Result {
+/// `v3d_tfu_job_run` (7.4 v3d_sched.c:288-341) after its fence: the job's time
+/// started, then the register writes.
+fn tfu_arm(run: &TfuRun, job: *mut core::ffi::c_void) -> Result {
     let bound = sched_device().inspect_err(|_| {
         SUBMIT_TFU_ERR_ENODEV.fetch_add(1, Ordering::Relaxed);
     })?;
@@ -5554,6 +5570,8 @@ fn tfu_arm(run: &TfuRun) -> Result {
         ENODEV
     })?;
     let hub_bank = KernelBank::new(&*hub_acc);
+    // SAFETY: `job` is the C job whose run this is (`pigra_v3d_rs_run`).
+    unsafe { pigra_v3d_job_start_run_stats(job) };
     // Test knob: the Nth run is left unarmed, so no IRQ comes and the
     // scheduler's timeout takes `pigra_v3d_rs_timedout`.
     // `forced` describes this run: a resubmitted run is armed again.
@@ -5566,14 +5584,36 @@ fn tfu_arm(run: &TfuRun) -> Result {
     Ok(())
 }
 
-/// `v3d_bin_job_run` (7.4 v3d_sched.c:176-237) after its fence: the job's
-/// perfmon started (`v3d_perfmon_start`, :213), then, under `V3D_CACHE_LOCK`
-/// (`cache_clean_lock`), `submit_cl_arm_bin`: the cache invalidate (:199),
-/// QMA/QMS/QTS, QBA, QEA (:217-228). `BPOS = 0` (:196) is not here: the shim
-/// writes it under the BIN slot's lock when it publishes the bin
-/// (`pigra_v3d_slot_publish`). `INT_CLR` is not written here, as upstream
-/// writes it only in its IRQ handler: a render may be running, and its
-/// completion would be lost.
+/// What the bin, render and CSD runs do between their slot and their register
+/// writes, in upstream's order (7.4 v3d_sched.c:199, :212-213; :257, :270-271;
+/// :361, :375-376): `v3d_invalidate_caches`, so the engine reads no stale L2T
+/// or slice line, under `V3D_CACHE_LOCK` (`cache_clean_lock`), then
+/// `v3d_job_start_stats`, then `v3d_perfmon_start` of the job's own perfmon, if
+/// no global one counts. Neither the job's time nor its counters include the
+/// invalidate.
+///
+/// # Safety
+///
+/// `job` is the C job whose run calls this.
+unsafe fn invalidate_and_start(
+    core_bank: &impl MmioBank,
+    pctr: &crate::perfmon::CorePctr<'_>,
+    job: *mut core::ffi::c_void,
+) {
+    with_cache_lock(|| crate::mirror::cache::invalidate(core_bank));
+    // SAFETY: the contract above.
+    unsafe { pigra_v3d_job_start_run_stats(job) };
+    // SAFETY: as above.
+    unsafe { crate::perfmon::start_job(pctr, job) };
+}
+
+/// `v3d_bin_job_run` (7.4 v3d_sched.c:176-237) after its slot section: the
+/// cache invalidate (:199), the job's time and perfmon started (:212-213), then
+/// `submit_cl_arm_bin`: QMA/QMS/QTS, QBA, QEA (:218-229). `BPOS = 0` (:196) is
+/// not here: the shim writes it under the BIN slot's lock when it publishes
+/// the bin (`pigra_v3d_slot_publish`). `INT_CLR` is not written here, as
+/// upstream writes it only in its IRQ handler: a render may be running, and
+/// its completion would be lost.
 fn cl_bin_arm(bin: &ClBin, job: *mut core::ffi::c_void) -> Result {
     let bound = sched_device().inspect_err(|_| {
         SUBMIT_CL_ERR_ENODEV.fetch_add(1, Ordering::Relaxed);
@@ -5584,7 +5624,7 @@ fn cl_bin_arm(bin: &ClBin, job: *mut core::ffi::c_void) -> Result {
     })?;
     let core_bank = KernelBank::new(&*core_acc);
     // SAFETY: `job` is the C job whose run this is (`pigra_v3d_rs_run`).
-    unsafe { crate::perfmon::start_job(&PctrBank::new(&*core_acc), job) };
+    unsafe { invalidate_and_start(&core_bank, &PctrBank::new(&*core_acc), job) };
     // Test knob: the Nth bin is published but left unarmed (no write of the
     // arm, CT0QBA/CT0QEA included), so no FLDONE comes and the bin's timeout
     // fires.
@@ -5594,17 +5634,14 @@ fn cl_bin_arm(bin: &ClBin, job: *mut core::ffi::c_void) -> Result {
     if forced {
         return Ok(());
     }
-    with_cache_lock(|| {
-        crate::mirror::submit::submit_cl_arm_bin(&core_bank, crate::pigra_regs::V3D_GEN_71, &bin.cl);
-    });
+    crate::mirror::submit::submit_cl_arm_bin(&core_bank, crate::pigra_regs::V3D_GEN_71, &bin.cl);
     Ok(())
 }
 
-/// `v3d_render_job_run` (7.4 v3d_sched.c:239-287) after its fence: the job's
-/// perfmon started (`v3d_perfmon_start`, :271), then
-/// `submit_cl_arm_render` (invalidate :256, QBA/QEA :278-279) under
-/// `V3D_CACHE_LOCK`. A render whose bin failed never reaches this
-/// (sched_shim.c, deviation DEV-8).
+/// `v3d_render_job_run` (7.4 v3d_sched.c:239-287): the cache invalidate
+/// (:257), the job's time and perfmon started (:270-271), then
+/// `submit_cl_arm_render`: QBA, QEA (:278-279). A render whose bin failed never
+/// reaches this (sched_shim.c, deviation DEV-8).
 fn cl_render_arm(render: &ClRender, job: *mut core::ffi::c_void) -> Result {
     let bound = sched_device().inspect_err(|_| {
         SUBMIT_CL_ERR_ENODEV.fetch_add(1, Ordering::Relaxed);
@@ -5617,7 +5654,7 @@ fn cl_render_arm(render: &ClRender, job: *mut core::ffi::c_void) -> Result {
     // SAFETY: `ktime_get` has no preconditions.
     render.armed_ns.store(unsafe { bindings::ktime_get() } as u64, Ordering::Relaxed);
     // SAFETY: as in `cl_bin_arm`.
-    unsafe { crate::perfmon::start_job(&PctrBank::new(&*core_acc), job) };
+    unsafe { invalidate_and_start(&core_bank, &PctrBank::new(&*core_acc), job) };
     // Test knob: the Nth render is left unarmed, so no FRDONE comes and the
     // render's timeout fires.
     // `forced` describes this run: a resubmitted run is armed again.
@@ -5627,10 +5664,22 @@ fn cl_render_arm(render: &ClRender, job: *mut core::ffi::c_void) -> Result {
         V3D_ABLATE_FORCED_RND_TO.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
-    with_cache_lock(|| {
-        crate::mirror::submit::submit_cl_arm_render(&core_bank, crate::pigra_regs::V3D_GEN_71, &render.cl);
-    });
+    crate::mirror::submit::submit_cl_arm_render(&core_bank, crate::pigra_regs::V3D_GEN_71, &render.cl);
     Ok(())
+}
+
+/// `v3d_clean_caches` (v3d_gem.c:214-248) under `V3D_CACHE_LOCK`, with
+/// upstream's line for each wait that gave up (`:235`, `:244`), both when both
+/// did; the caller goes on, as upstream's (a `void`). Sleeps.
+pub(crate) fn clean_caches(dev: &kernel::device::Device, core_bank: &impl MmioBank) {
+    use crate::mirror::error::CacheError;
+    let r = with_cache_lock(|| crate::mirror::cache::clean(core_bank, wait_for_100ms));
+    if matches!(r, Err(CacheError::TmuWcfTimeout | CacheError::TmuWcfAndL2tCleanTimeout)) {
+        dev_err!(dev, "[drm] *ERROR* Timeout waiting for TMU write combiner flush\n");
+    }
+    if matches!(r, Err(CacheError::L2tCleanTimeout | CacheError::TmuWcfAndL2tCleanTimeout)) {
+        dev_err!(dev, "[drm] *ERROR* Timeout waiting for L2T clean\n");
+    }
 }
 
 /// `v3d_cache_clean_job_run` (v3d_sched.c:698-712), the clean itself
@@ -5647,17 +5696,13 @@ fn cl_clean_run() -> Result {
         ENODEV
     })?;
     let core_bank = KernelBank::new(&*core_acc);
-    if let Err(e) =
-        with_cache_lock(|| crate::mirror::cache::clean(&core_bank, PIGRA_V3D_RESET_MAX_ITERS))
-    {
-        dev_err!(bound, "pigra-v3d: cache clean failed: {:?}\n", e);
-    }
+    clean_caches(bound, &core_bank);
     Ok(())
 }
 
 /// `v3d_csd_job_run` (v3d_sched.c:347-406) after its fence and the
 /// zero-workgroup test (`pigra_v3d_rs_csd_dispatches`): the cache invalidate
-/// (:361), the job's perfmon started (7.4 v3d_sched.c:376), then CFG1..6,
+/// (:361), the job's time and perfmon started (:375-376), then CFG1..6,
 /// CFG7 = 0 and CFG0 last (:378-391) from the job's words.
 ///
 /// A CSD runs beside bin, render and TFU, so every shared-register write here
@@ -5679,20 +5724,16 @@ fn csd_run(run: &CsdRun, job: *mut core::ffi::c_void) -> Result {
         ENODEV
     })?;
     let core_bank = KernelBank::new(&*core_acc);
-    // `v3d_invalidate_caches` (v3d_sched.c:361) before the dispatch, so it
-    // reads no stale L2T or slice line.
-    with_cache_lock(|| crate::mirror::cache::invalidate(&core_bank));
     let cfg = run.cfg.load();
-    // `job->timedout_batches = job->args.cfg[4]` (7.4 v3d_sched.c:371): the
-    // first timeout compares against the batches queued. The hardware count
-    // moves when the batch starts, so a dispatch hung in its first batch is
-    // still reset at the second timeout, about 1 s after it (measured with the
-    // C driver and with this one).
+    // `job->timedout_batches = job->args.cfg[4]` (7.4 v3d_sched.c:371) and
+    // `job->timedout_sg_ids = 0` (mainline d0734ce1015e, deviation DEV-135):
+    // the first timeout compares against the batches queued and no supergroup.
+    // Both hardware counts move when the first batch starts, so a dispatch
+    // hung in it is still reset at the second timeout, about 1 s after it
+    // (measured with the C driver and with this one).
     run.progress.start_csd(cfg[4]);
-    // `v3d_perfmon_start` (7.4 v3d_sched.c:376): the job's own perfmon, if
-    // no global one counts.
     // SAFETY: as in `cl_bin_arm`.
-    unsafe { crate::perfmon::start_job(&PctrBank::new(&*core_acc), job) };
+    unsafe { invalidate_and_start(&core_bank, &PctrBank::new(&*core_acc), job) };
     // Test knob: the Nth run is left without its CFG writes, so no CSDDONE
     // comes and the CSD's timeout fires.
     // `forced` describes this run: a resubmitted run is armed again.
@@ -5875,7 +5916,8 @@ fn cl_progress_now(
 }
 
 /// The CORE bank's progress snapshot of the CSD (`V3D_CSD_CURRENT_CFG4`, the
-/// batches left, v3d_sched.c:782), for its timeout's judge.
+/// batches left, v3d_sched.c:782, and the supergroup IDs in use of
+/// `V3D_V7_CSD_EXT_STATUS`, deviation DEV-135), for its timeout's judge.
 fn csd_progress_now(
     bound: &kernel::device::Device<kernel::device::Bound>,
 ) -> Option<crate::mirror::timeout::ProgressSnapshot> {
@@ -5885,8 +5927,10 @@ fn csd_progress_now(
 }
 
 /// CSD timeout (`v3d_csd_job_timedout`, 7.4 v3d_sched.c:777-794): NO_HANG
-/// while the batches left move, the first comparison being against the batches
-/// the run queued (:371), else the shared reset. Neither CL streak moves:
+/// while the batches left or the supergroup IDs in use move, the first
+/// comparison being against the batches the run queued (:371) and zero IDs,
+/// else the shared reset. The IDs are mainline commit d0734ce1015e, which 7.4
+/// does not have (deviation DEV-135). Neither CL streak moves:
 /// `consecutive=` belongs to the CL lines; upstream keeps none.
 fn csd_timedout(run: &CsdRun, job: *mut core::ffi::c_void) -> bool {
     let Ok(bound) = sched_device() else {
@@ -5974,25 +6018,17 @@ fn cl_render_timedout(render: &ClRender, job: *mut core::ffi::c_void) -> bool {
     let now_ns = unsafe { bindings::ktime_get() } as u64;
     let elapsed_ms = now_ns.saturating_sub(render.armed_ns.load(Ordering::Relaxed))
         / kernel::time::NSEC_PER_MSEC as u64;
-    if let Ok(core_devres) = sched_core_devres() {
-        if let Ok(core_acc) = core_devres.access(bound) {
-            let core_bank = KernelBank::new(&*core_acc);
-            let (chunks, owned) = crate::overflow::pool_snapshot();
-            dev_err!(
-                bound,
-                "pigra-v3d: render timeout state: forced={} elapsed_ms={} CT1CS=0x{:x} CT1CA=0x{:x} CT1EA=0x{:x} rcl_end=0x{:x} oom_cum={} chunks={} owned={}\n",
-                forced,
-                elapsed_ms,
-                core_bank.read32(crate::pigra_regs::ctl::cle::V3D_CLE_CT1CS),
-                core_bank.read32(crate::pigra_regs::ctl::cle::V3D_CLE_CT1CA),
-                core_bank.read32(crate::pigra_regs::ctl::cle::V3D_CLE_CT1EA),
-                render.cl.rcl_end,
-                crate::driver::CORE_IRQ_OOM.load(Ordering::Relaxed),
-                chunks,
-                owned,
-            );
-        }
-    }
+    let (chunks, owned) = crate::overflow::pool_snapshot();
+    dev_err!(
+        bound,
+        "pigra-v3d: render timeout state: forced={} elapsed_ms={} rcl_end=0x{:x} oom_cum={} chunks={} owned={}\n",
+        forced,
+        elapsed_ms,
+        render.cl.rcl_end,
+        crate::driver::CORE_IRQ_OOM.load(Ordering::Relaxed),
+        chunks,
+        owned,
+    );
     let stats = &render.client_stats;
     sched_timeout_reset(bound, job, stats, "render", || {
         dev_err!(
@@ -7210,11 +7246,15 @@ fn create_bo(
     // Pin pages + get sg_table. Mirrors v3d_bo.c:114.
     // SAFETY: gem_obj is a valid shmem-backed drm_gem_object just created.
     let sgt = unsafe { drm_gem_shmem_get_pages_sgt(gem_obj) };
-    if sgt.is_null() || unsafe { bindings::IS_ERR(sgt.cast::<core::ffi::c_void>()) } {
+    // SAFETY: IS_ERR is always callable on a raw pointer.
+    if unsafe { bindings::IS_ERR(sgt.cast::<core::ffi::c_void>()) } {
+        // SAFETY: IS_ERR returned true; PTR_ERR is defined for ERR_PTR values.
+        let e = unsafe { bindings::PTR_ERR(sgt.cast::<core::ffi::c_void>()) };
         // Drop the BO: the put of its only reference chains to the shmem
         // helper's .free, which releases the unbacked shmem object.
         unsafe { pigra_v3d_drm_gem_object_put(gem_obj) };
-        return Err(ENOMEM);
+        // `return PTR_ERR(sgt)` (v3d_bo.c:114-116).
+        return Err(Error::from_errno(e as i32));
     }
 
     // Walk sg_table into segments for V3D PT install. Same shape as
@@ -7242,7 +7282,7 @@ fn create_bo(
         Err(_) => {
             let alloc_n = V3D_BO_TOTAL_ALLOC.load(Ordering::Relaxed);
             let free_n = V3D_BO_TOTAL_FREE.load(Ordering::Relaxed);
-            pr_err!(
+            pr_verbose!(
                 "pigra-v3d: BO ENOSPC (shmem-create iova num_pages={}) — alloc={} free={} hwm={} cap={}\n",
                 num_pages as u64, alloc_n, free_n,
                 crate::driver::V3D_IOVA_ALLOC.high_water_mark() as u64,

@@ -3,11 +3,11 @@
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum MmuError {
-    /// The MMUC flush never went idle within `max_iters`: the first wait of
+    /// The MMUC flush did not go idle in time: the first wait of
     /// `v3d_mmu_flush_all_locked` (7.2 `v3d_mmu.c:52-53`), upstream's
     /// «MMUC flush wait idle failed» (`:55`).
     MmucFlushTimeout,
-    /// The MMUC flush went idle but the TLB clear did not within `max_iters`:
+    /// The MMUC flush went idle but the TLB clear did not in time:
     /// the second wait (`v3d_mmu.c:62-63`), upstream's «MMU TLB clear wait
     /// idle failed» (`:65`).
     TlbClearTimeout,

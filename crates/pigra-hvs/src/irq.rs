@@ -6,8 +6,8 @@
 //! The function here takes one `channel` and the caller's `bg_fill_active` (upstream
 //! `hvs->bg_fill[channel]`), so this crate keeps no state.
 //!
-//! The C handler then calls `vc4_hvs_schedule_dlist_sweep` to free old display lists. Here the next
-//! allocation frees them (deviation DEV-95).
+//! The C handler then calls `vc4_hvs_schedule_dlist_sweep` to free old display lists; the kernel
+//! wrapper does the same after this function (`super::dlist_pool`).
 
 use crate::pigra_asm::MmioBank;
 use crate::pigra_regs::hvs::{dispx_ctrl1, scaler6_dispx_ctrl1_c0, scaler6_dispx_ctrl1_d0};

@@ -16,11 +16,16 @@ use kernel::error::{from_err_ptr, to_result, Result};
 
 // ---------------------------------------------------------------------------
 // C helpers used in the drm_driver table.
-// drm_gem_dma_dumb_create: drivers/gpu/drm/drm_gem_dma_helper.c:315, signature
-// include/drm/drm_gem_dma_helper.h:146.
+// drm_gem_dma_dumb_create_internal: drivers/gpu/drm/drm_gem_dma_helper.c:270,
+// signature include/drm/drm_gem_dma_helper.h:141.
 // ---------------------------------------------------------------------------
 unsafe extern "C" {
-    fn drm_gem_dma_dumb_create(
+    // `vc5_dumb_create` (vc4_drv.c:80-91) raises the pitch to
+    // DIV_ROUND_UP(width * bpp, 8) and the size to pitch * height, then calls
+    // this, which does the same two steps itself: so it is the callback here.
+    // `drm_gem_dma_dumb_create` rounds the pitch to whole bytes per pixel and
+    // the size to pages.
+    fn drm_gem_dma_dumb_create_internal(
         file_priv: *mut bindings::drm_file,
         drm: *mut bindings::drm_device,
         args: *mut bindings::drm_mode_create_dumb,
@@ -168,7 +173,7 @@ pub(crate) const PIGRA_DRM_DRIVER: bindings::drm_driver = bindings::drm_driver {
     prime_fd_to_handle: None,
     gem_prime_import: None,
     gem_prime_import_sg_table: Some(pigra_prime_import_sg_table),
-    dumb_create:    Some(drm_gem_dma_dumb_create),
+    dumb_create:    Some(drm_gem_dma_dumb_create_internal),
     dumb_map_offset: None,
     fbdev_probe:  PIGRA_FBDEV_PROBE,
     show_fdinfo:  None,
@@ -214,7 +219,7 @@ pub(crate) const PIGRA_DRM_DRIVER: bindings::drm_driver = bindings::drm_driver {
     prime_fd_to_handle: None,
     gem_prime_import: None,
     gem_prime_import_sg_table: Some(pigra_prime_import_sg_table),
-    dumb_create:    Some(drm_gem_dma_dumb_create),
+    dumb_create:    Some(drm_gem_dma_dumb_create_internal),
     dumb_map_offset: None,
     fbdev_probe:  PIGRA_FBDEV_PROBE,
     show_fdinfo:  None,

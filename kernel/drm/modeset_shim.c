@@ -31,6 +31,7 @@
 #include <linux/srcu.h>
 #include <linux/delay.h>
 #include <linux/module.h>	/* module_param (force_hotplug) */
+#include <linux/mutex.h>
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -243,7 +244,7 @@ int pigra_drm_async_update(u32 plane_idx, u32 channel,
  * PIGRA_ASYNC_FLIP_STORED (the stored words only), PIGRA_ASYNC_FLIP_SUPERSEDED
  * (@words were rebuilt since prepare: they are left alone, and the live list is
  * written while it still scans the prepared build), -ENODEV or -EINVAL. The
- * commit spins on the channel's flush guard: process context only.
+ * commit takes the channel's flush mutex: process context only.
  */
 int pigra_drm_async_flip_prepare(const struct pigra_plane_desc *old_desc,
 				 const struct pigra_plane_desc *new_desc,
@@ -305,6 +306,11 @@ static int force_hotplug;
 module_param(force_hotplug, int, 0644);
 MODULE_PARM_DESC(force_hotplug, "bit field to force hotplug detection. bit0 = HDMI0");
 
+/* No MODULE_SOFTDEP("pre: snd-soc-hdmi-codec") as in vc4_drv.c:578: kmod takes
+ * one softdep entry of a module, the module's own before /etc/modprobe.d, and it
+ * would hide the one of pigra.conf, which loads pigra_iommu first and names the
+ * codec too. */
+
 /* This driver's own parameter; upstream has none. */
 PIGRA_DEFINE_VERBOSE_PARAM("log the steps of mode setting, job and buffer handling");
 
@@ -322,9 +328,9 @@ void pigra_drm_hdmi_count_link_reset(u32 instance);
 /*
  * plane_update.rs, mirror of vc6_hvs_eof_irq_handler (vc4_hvs.c:2076-2101).
  * `channel` selects the BG_FILL_WANTED cell and the CTRL1 register. Returns
- * IRQ_HANDLED (1) after the read-modify-write of CTRL1.BGENB, and IRQ_NONE (0)
- * when the HVS bank or the stepping is not published or the channel is out of
- * range.
+ * IRQ_HANDLED (1) after the read-modify-write of CTRL1.BGENB and the start of
+ * the dlist sweep if a list is stale, and IRQ_NONE (0) when the HVS bank or the
+ * stepping is not published or the channel is out of range.
  */
 int pigra_drm_hvs_eof_irq_ch(u32 channel);
 
@@ -333,11 +339,19 @@ int pigra_drm_hvs_eof_irq_ch(u32 channel);
  * SCALER6_DISPX_DL.LACT and compares it with the dlist head that
  * pigra_drm_flush_planes committed. Returns non-zero when the HVS has latched
  * that head (the pending flip event may be sent), 0 to defer to a later vblank
- * (vc4_crtc.c:861-868).
+ * (vc4_crtc.c:861-868) or when no event waits (!@event_waits).
  *
  * Safe from hard-IRQ context.
  */
-int pigra_drm_should_deliver_flip_done(u32 instance);
+int pigra_drm_should_deliver_flip_done(u32 instance, bool event_waits);
+
+/* plane_update.rs: point HVS channel 1 at HDMI1 (vc4_kms.c:391-394). Process
+ * context, inside pigra_drm_hw_enter. */
+void pigra_drm_hvs_mux_dsp1_hdmi1(void);
+
+/* plane_alloc.rs: the body of vc4_hvs_dlist_free_work (vc4_hvs.c:1264-1286).
+ * Process context. */
+void pigra_drm_dlist_sweep(void);
 
 /*
  * plane_update.rs: the scanout position for the vblank timestamp. Reads
@@ -369,7 +383,8 @@ int pigra_drm_scanout_position(u32 instance, int in_vblank_irq,
  * requested. Upstream then enables it while the channel has stale dlist entries
  * (vc4_hvs.c:1021-1085); here the first vblank enable of the pipe enables it
  * and it stays enabled for the bind (deviation DEV-16), at the cost of one
- * interrupt per frame.
+ * interrupt per frame. The stale entries are freed as upstream's, by a work the
+ * interrupt queues.
  */
 #define PIGRA_NUM_HVS_CHANNELS 2
 
@@ -531,8 +546,8 @@ static struct drm_pending_vblank_event *
  * A slot still occupied holds an event whose vblank never showed its LACT
  * (DRM's 10 s flip_done wait already gave up on it): it is sent now with its
  * reference dropped, so no completion is lost, and counted in
- * FLIP_EVENT_IMMEDIATE. Upstream overwrites it unsent (vc4_hvs.c:1733). The
- * caller holds event_lock (drm_crtc_send_vblank_event needs it);
+ * FLIP_EVENT_IMMEDIATE. Upstream overwrites it unsent (vc4_hvs.c:1733;
+ * deviation DEV-141). The caller holds event_lock (drm_crtc_send_vblank_event needs it);
  * drm_crtc_vblank_put nests vbl_lock inside it as drm_crtc_vblank_off does
  * (drm_vblank.c:1380-1382, :1413). Shared by pigra_crtc_atomic_flush and, for
  * the enabling commit, pigra_pipe_enable.
@@ -592,9 +607,68 @@ void pigra_drm_hvs_rmw_unlock_irqrestore(unsigned long flags)
 }
 
 /*
+ * hvs->mm_lock (vc4_drv.h:392): the dlist, LBM and UPM pools of plane_alloc.rs.
+ * The pools are module statics (deviation DEV-14), and so is their lock.
+ */
+static DEFINE_SPINLOCK(pigra_drm_hvs_mm_lock);
+
+unsigned long pigra_drm_hvs_mm_lock_irqsave(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pigra_drm_hvs_mm_lock, flags);
+	return flags;
+}
+
+void pigra_drm_hvs_mm_unlock_irqrestore(unsigned long flags)
+{
+	spin_unlock_irqrestore(&pigra_drm_hvs_mm_lock, flags);
+}
+
+/*
+ * hvs->free_dlist_work (vc4_drv.h:395). It reads the pools' statics and the
+ * published HVS base only, never the bind it was queued in, and set_hw_live
+ * (plane_alloc.rs) cancels it before that base goes. vc4 cancels its work
+ * nowhere.
+ */
+static void pigra_drm_dlist_sweep_fn(struct work_struct *work)
+{
+	(void)work;
+	pigra_drm_dlist_sweep();
+}
+
+static DECLARE_WORK(pigra_drm_dlist_sweep_work, pigra_drm_dlist_sweep_fn);
+
+void pigra_drm_dlist_sweep_queue(void)
+{
+	queue_work(system_dfl_wq, &pigra_drm_dlist_sweep_work); /* vc4_hvs.c:1204 */
+}
+
+void pigra_drm_dlist_sweep_cancel(void)
+{
+	cancel_work_sync(&pigra_drm_dlist_sweep_work);
+}
+
+/* The flush mutexes of plane_update.rs, one per HVS channel. */
+static struct mutex pigra_drm_flush_mutex[PIGRA_NUM_HVS_CHANNELS] = {
+	__MUTEX_INITIALIZER(pigra_drm_flush_mutex[0]),
+	__MUTEX_INITIALIZER(pigra_drm_flush_mutex[1]),
+};
+
+void pigra_drm_flush_lock(u32 channel)
+{
+	mutex_lock(&pigra_drm_flush_mutex[channel]);
+}
+
+void pigra_drm_flush_unlock(u32 channel)
+{
+	mutex_unlock(&pigra_drm_flush_mutex[channel]);
+}
+
+/*
  * Per-channel EOF hard-IRQ thunks: pigra_drm_hvs_eof_irq_ch does the CTRL1.BGENB
- * update. Two symbols, not one with the channel in dev_id, because upstream's
- * dev_id is the drm_device.
+ * update and starts the dlist sweep. Two symbols, not one with the channel in
+ * dev_id, because upstream's dev_id is the drm_device.
  */
 static irqreturn_t pigra_drm_hvs_eof_ch0_thunk(int irq, void *dev_id)
 {
@@ -616,8 +690,9 @@ static irqreturn_t pigra_drm_hvs_eof_ch1_thunk(int irq, void *dev_id)
  * (bcm2712.dtsi:775-776). devm, as vc4_hvs.c:2816-2821.
  *
  * IRQF_NO_AUTOEN (vc4_hvs.c:2819): the line stays disabled until
- * pigra_drm_hvs_eof_arm() at the pipe's first vblank enable. Errors are logged
- * but not fatal.
+ * pigra_drm_hvs_eof_arm() at the pipe's first vblank enable. A missing line
+ * fails the bind (vc4_hvs.c:2806-2811): without it no stale dlist is freed. So
+ * does a refused request, whose result upstream ignores.
  *
  * Teardown order: devres frees these lines only after PinnedDrop has disabled
  * the HVS disp and core clocks, as upstream, where vc4_hvs_unbind disables both
@@ -630,33 +705,21 @@ static irqreturn_t pigra_drm_hvs_eof_ch1_thunk(int irq, void *dev_id)
  * false (drmm_kzalloc) as hvs->eof_irq[i]'s does (vc4_hvs.c:2155, :2823): each
  * bind requests a new, disabled line, so its first vblank enable must arm it.
  */
-static void pigra_drm_hvs_eof_request(struct drm_device *drm,
-				       struct pigra_drm_bind *b,
-				       u32 channel,
-				       const char *irq_name,
-				       const char *devname)
+static int pigra_drm_hvs_eof_request(struct drm_device *drm,
+				     struct pigra_drm_bind *b,
+				     u32 channel,
+				     const char *irq_name,
+				     const char *devname)
 {
-	struct platform_device *pdev;
 	irq_handler_t thunk;
 	int irq;
 	int ret;
 
-	if (!drm || !drm->dev || !b || channel >= PIGRA_NUM_HVS_CHANNELS)
-		return;
-
-	pdev = to_platform_device(drm->dev);
-	if (!pdev)
-		return;
-
-	irq = platform_get_irq_byname(pdev, irq_name);
+	irq = platform_get_irq_byname(to_platform_device(drm->dev), irq_name);
 	if (irq < 0) {
-		/* The driver works without the line, only the background fill
-		 * does not follow the commits. platform_get_irq_byname has
-		 * logged the error (drivers/base/platform.c). */
-		pigra_verbose(dev_info, drm->dev,
-			      "pigra-drm: platform_get_irq_byname(%s) failed: %d — channel %u EOF disabled\n",
-			      irq_name, irq, channel);
-		return;
+		dev_err(drm->dev, "Couldn't get %s interrupt: %d\n",
+			irq_name, irq);
+		return irq;
 	}
 
 	thunk = (channel == 1) ? pigra_drm_hvs_eof_ch1_thunk
@@ -664,26 +727,30 @@ static void pigra_drm_hvs_eof_request(struct drm_device *drm,
 	ret = devm_request_irq(drm->dev, irq, thunk, IRQF_NO_AUTOEN, devname,
 			       drm);
 	if (ret) {
-		dev_warn(drm->dev,
-			 "pigra-drm: devm_request_irq(%s) failed: %d — channel %u EOF disabled\n",
-			 irq_name, ret, channel);
-		return;
+		dev_err(drm->dev, "pigra-drm: request of %s failed: %d\n",
+			irq_name, ret);
+		return ret;
 	}
 
 	b->eof_irq[channel].desc = irq;				/* vc4_hvs.c:2823 */
 	pigra_verbose(dev_info, drm->dev,
 		      "pigra-drm: HVS %s IRQ %d requested (IRQF_NO_AUTOEN — arms on first vblank enable for channel %u)\n",
 		      irq_name, irq, channel);
+	return 0;
 }
 
 /* Request both channels; called from pigra_drm_modeset_init. */
-static void pigra_drm_hvs_eof_ch0_request(struct drm_device *drm,
-					  struct pigra_drm_bind *b)
+static int pigra_drm_hvs_eof_request_all(struct drm_device *drm,
+					 struct pigra_drm_bind *b)
 {
-	pigra_drm_hvs_eof_request(drm, b, /*channel=*/0, "ch0-eof",
-				  "pigra_drm_hvs_ch0_eof");
-	pigra_drm_hvs_eof_request(drm, b, /*channel=*/1, "ch1-eof",
-				  "pigra_drm_hvs_ch1_eof");
+	int ret;
+
+	ret = pigra_drm_hvs_eof_request(drm, b, /*channel=*/0, "ch0-eof",
+					"pigra_drm_hvs_ch0_eof");
+	if (ret)
+		return ret;
+	return pigra_drm_hvs_eof_request(drm, b, /*channel=*/1, "ch1-eof",
+					 "pigra_drm_hvs_ch1_eof");
 }
 
 /*
@@ -1201,6 +1268,10 @@ static void pigra_pipe_enable(struct drm_simple_display_pipe *pipe,
 	int rc;
 	int idx;
 
+	drm_dbg(crtc->dev, "Enabling CRTC %s (%u) connected to Encoder %s (%u)\n",
+		crtc->name, crtc->base.id, pipe->encoder.name,
+		pipe->encoder.base.id);				/* vc4_crtc.c:683-684 */
+
 	/* vc4_crtc_atomic_enable returns at once on a torn-down device
 	 * (vc4_crtc.c:686-687). The event pigra_crtc_atomic_flush left for this
 	 * enable is sent here, because commit_hw_done WARNs on an event nobody
@@ -1302,6 +1373,11 @@ static void pigra_pipe_disable(struct drm_simple_display_pipe *pipe)
 	bool hw;
 	int idx;
 	int rc;
+
+	drm_dbg(pipe->crtc.dev,
+		"Disabling CRTC %s (%u) connected to Encoder %s (%u)\n",
+		pipe->crtc.name, pipe->crtc.base.id, pipe->encoder.name,
+		pipe->encoder.base.id);				/* vc4_crtc.c:652-653 */
 
 	/* vc4_crtc_atomic_disable keeps drm_crtc_vblank_off and the event send
 	 * outside the bracket and gates only the hardware steps (vc4_crtc.c:658,
@@ -1953,7 +2029,18 @@ static int pigra_plane_atomic_async_check(struct drm_plane *plane,
 	struct drm_plane_state *ns = drm_atomic_get_new_plane_state(state, plane);
 	struct pigra_plane_desc old_d, new_d;
 
-	(void)flip;
+	/*
+	 * @flip is set only when the atomic ioctl asks whether a plane takes an
+	 * async page flip (drm_atomic_uapi.c:1322-1325), before the commit's own
+	 * check. vc4 refuses it for every visible plane: its check builds the
+	 * plane's words behind the ones the duplicated state already has
+	 * (vc4_plane.c:2674), so the count never equals the old state's (:2684).
+	 * An RGB plane wholly off screen has no words, and vc4 accepts it.
+	 * With the plane off it reads the format of a NULL fb first (:2021;
+	 * deviation DEV-139).
+	 */
+	if (flip)
+		return -EINVAL;
 
 	if (!plane->state || !ns)
 		return -EINVAL;
@@ -1964,7 +2051,8 @@ static int pigra_plane_atomic_async_check(struct drm_plane *plane,
 	 * must not own a handle the current state does not. The full check that
 	 * ran first (drm_atomic_helper.c:1133, :1137-1138) kept every same-size
 	 * handle, so this refuses exactly a size change. Upstream lets that
-	 * case through, with a freed UPM range still on the screen.
+	 * case through, with a freed UPM range still on the screen (deviation
+	 * DEV-140).
 	 */
 	if (memcmp(&to_pigra_plane_state(plane->state)->hw,
 		   &to_pigra_plane_state(ns)->hw,
@@ -2652,7 +2740,10 @@ static struct drm_plane_helper_funcs pigra_primary_helper_funcs;
  *     driver binds.
  * A missing HDMI node returns NULL, logged: the connector of that instance is
  * still created, without DDC, and reports "disconnected". Upstream has no
- * component, and so no connector, for it (deviation DEV-100).
+ * component, and so no connector, for it (deviation DEV-100). A node that DT
+ * disables is the same case (deviation DEV-73): it has no platform device
+ * (drivers/of/platform.c:161-163), and an overlay that disables HDMI1
+ * (`nohdmi1`) disables its ddc bus too, so a deferral would never end.
  */
 static struct i2c_adapter *pigra_drm_resolve_ddc(struct drm_device *drm,
 						 const char *compatible)
@@ -2665,6 +2756,13 @@ static struct i2c_adapter *pigra_drm_resolve_ddc(struct drm_device *drm,
 	if (!hdmi_np) {
 		pigra_verbose(dev_info, drm->dev,
 			      "pigra-drm: DT node %s not found — no DDC available\n",
+			      compatible);
+		return NULL;
+	}
+	if (!of_device_is_available(hdmi_np)) {	/* of/platform.c:161 */
+		of_node_put(hdmi_np);
+		pigra_verbose(dev_info, drm->dev,
+			      "pigra-drm: DT node %s disabled — no DDC available\n",
 			      compatible);
 		return NULL;
 	}
@@ -3394,6 +3492,20 @@ static int pigra_encoder_atomic_check(struct drm_encoder *encoder,
 	struct drm_display_mode *mode = &crtc_state->adjusted_mode;
 	int ret;
 
+	/*
+	 * deviation DEV-73: vc4 has no connector for an HDMI without a device,
+	 * so there a mode set on it cannot be asked for. The commit is refused
+	 * even with active = false, because a later DPMS on is not checked here
+	 * again. mode_fixup skips a connector without a CRTC
+	 * (drm_atomic_helper.c:444-445), so switching the head off passes.
+	 */
+	if (!pigra_hdmi_present(pigra_crtc_instance(crtc_state->crtc))) {
+		drm_dbg_atomic(encoder->dev,
+			       "pigra-drm: HDMI%u has no device, mode set refused\n",
+			       pigra_crtc_instance(crtc_state->crtc));
+		return -ENODEV;
+	}
+
 	/* vc4_hdmi.c:1783-1803 */
 	ret = pigra_drm_hdmi_encoder_check_odd_h(pigra_crtc_instance(crtc_state->crtc),
 						 &mode->hsync_start,
@@ -3483,7 +3595,8 @@ static const struct drm_mode_config_funcs pigra_mode_config_funcs = {
 /*
  * Selects the commit tail: 1 is vc4_atomic_commit_tail (vc4_kms.c:503-540), 0
  * leaves mode_config.helper_private NULL, so that commit_tail() runs
- * drm_atomic_helper_commit_tail (drm_atomic_helper.c:2082-2085, :1994-2011).
+ * drm_atomic_helper_commit_tail (drm_atomic_helper.c:2082-2085, :1994-2011),
+ * and HVS channel 1 keeps the output mux it was left with.
  *
  * The default tail ends with drm_atomic_helper_wait_for_vblanks (:1894), vc4's
  * with drm_atomic_helper_wait_for_flip_done (vc4_kms.c:538). The difference
@@ -3498,7 +3611,8 @@ static const struct drm_mode_config_funcs pigra_mode_config_funcs = {
  *    (pigra_drm_check_and_deliver_flip_done). cleanup_planes must follow that
  *    moment, not a vblank before it.
  * 3. So cleanup_done completes on the latch too, and stall_checks (:2422-2426)
- *    makes the second-next commit wait for it.
+ *    makes the second-next commit wait for it. A legacy cursor commit is the
+ *    exception: the core completes its flip_done at once (:2560-2564).
  *
  * Left out of vc4_atomic_commit_tail:
  *   - The wait for the pending commits of the HVS FIFOs (vc4_kms.c:466-483): it
@@ -3507,8 +3621,6 @@ static const struct drm_mode_config_funcs pigra_mode_config_funcs = {
  *   - The core and disp clock rate requests (vc4_kms.c:485-501, :542-552): only
  *     for VC4_GEN_5.
  *   - The CTM commit (vc4_kms.c:505-506): only for VC4_GEN_4.
- *   - The PV muxing commit (vc4_kms.c:518-521): the output mux of channel 1 is
- *     fixed and written when the channel starts (mode_configure.rs).
  *   - Everything of the transposer (writeback), which is not mirrored.
  *
  * commit_planes runs with vc4's DRM_PLANE_COMMIT_ACTIVE_ONLY (vc4_kms.c:529-530):
@@ -3522,11 +3634,39 @@ static const struct drm_mode_config_funcs pigra_mode_config_funcs = {
 #define PIGRA_ATOMIC_COMMIT_TAIL_VC4_FORM 1
 
 #if PIGRA_ATOMIC_COMMIT_TAIL_VC4_FORM
+/*
+ * vc6_hvs_pv_muxing_commit (vc4_kms.c:350-396): the output mux of HVS channel 1,
+ * written only when a commit changes that CRTC's `enable` to on: `update_muxing`
+ * is set where it differs (:1042-1052), and a CRTC switched off has no channel
+ * (:1055-1063, :370). The channel is the pipe instance and its encoder HDMI1
+ * (:376-378).
+ */
+static void pigra_hvs_pv_muxing_commit(struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *old_state, *new_state;
+	struct drm_crtc *crtc;
+	int idx;
+	int i;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old_state, new_state, i) {
+		if (old_state->enable == new_state->enable || !new_state->enable)
+			continue;
+		if (pigra_crtc_instance(crtc) != 1)
+			continue;
+		if (!pigra_drm_hw_enter(crtc->dev, &idx))
+			return;
+		pigra_drm_hvs_mux_dsp1_hdmi1();
+		pigra_drm_hw_exit(idx);
+	}
+}
+
 static void pigra_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *dev = state->dev;
 
 	drm_atomic_helper_commit_modeset_disables(dev, state);	/* vc4_kms.c:503 */
+
+	pigra_hvs_pv_muxing_commit(state);			/* vc4_kms.c:520 */
 
 	drm_atomic_helper_commit_planes(dev, state,
 					DRM_PLANE_COMMIT_ACTIVE_ONLY);	/* vc4_kms.c:529-530 */
@@ -3993,32 +4133,11 @@ void pigra_drm_check_and_deliver_flip_done(u32 instance, struct drm_crtc *crtc)
 	if (instance >= PIGRA_NUM_HVS_CHANNELS || !crtc)
 		return;
 
-	/*
-	 * Return early without any MMIO: most vblanks have no pending flip (24
-	 * fps content on a 60 Hz output, for example). The unlocked read is
-	 * safe: an event a racing atomic_flush stores is found at the next
-	 * vblank at the latest. READ_ONCE because the writers store under
-	 * event_lock and this reader holds nothing.
-	 */
-	if (!READ_ONCE(pigra_drm_pending_flip_event[instance]))
-		return;
-
-	/*
-	 * A first look without the lock: if the hardware has not latched the
-	 * committed dlist, event_lock is not taken at all. This runs on every
-	 * vblank IRQ, and every atomic commit takes that lock.
-	 */
-	if (!pigra_drm_should_deliver_flip_done(instance))
-		return;
-
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	/*
-	 * Test again under the lock: a racing atomic_flush may just have
-	 * published a new COMMITTED_DLIST_DWORDS[instance] that the LACT does
-	 * not match yet.
-	 */
-	if (pigra_drm_pending_flip_event[instance] &&
-	    pigra_drm_should_deliver_flip_done(instance)) {
+	/* The latched list is read at every vblank, event or not
+	 * (vc4_crtc.c:858-868). */
+	if (pigra_drm_should_deliver_flip_done(instance,
+			pigra_drm_pending_flip_event[instance] != NULL)) {
 		event = pigra_drm_pending_flip_event[instance];
 		pigra_drm_pending_flip_event[instance] = NULL;
 		drm_crtc_send_vblank_event(crtc, event);
@@ -4117,9 +4236,10 @@ pigra_prime_import_sg_table(struct drm_device *dev,
  * The atomic ioctl's DRM_MODE_PAGE_FLIP_ASYNC (drm_atomic_uapi.c:1695-1702,
  * DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP drm_ioctl.c:303-305) needs no hook: the core
  * admits only an FB_ID / IN_FENCE_FD / FB_DAMAGE_CLIPS change
- * (drm_atomic_uapi.c:1309-1334, a non-primary plane through its
- * .atomic_async_check) and commits as usual. Neither vc4 nor this driver reads
- * crtc_state->async_flip, so that flip is vblank-paced on both.
+ * (drm_atomic_uapi.c:1309-1334), of a primary plane only, because the
+ * .atomic_async_check of the others refuses, and commits as usual. Neither vc4
+ * nor this driver reads crtc_state->async_flip, so that flip is vblank-paced on
+ * both.
  *
  * A synchronous commit that leaves the primary out but flushes its CRTC while a
  * fenced flip waits composes the primary's stored words, i.e. the old buffer, as
@@ -4216,10 +4336,8 @@ static void pigra_async_flip_work(struct work_struct *work)
 	atomic_dec(&q->queued);
 }
 
-/* Complete @fs after the flips already on the queue. An ordered workqueue of
- * normal priority: the work can spin on the channel's flush guard
- * (pigra_drm_async_flip_commit) while a flush holds it, and a higher-priority
- * spinner would starve a preempted holder on its CPU. */
+/* Complete @fs after the flips already on the queue, an ordered workqueue as
+ * upstream's (vc4_crtc.c:1457-1460). */
 static void pigra_async_flip_queue(struct pigra_async_flip *fs)
 {
 	atomic_inc(&fs->q->queued);
@@ -4769,7 +4887,10 @@ int pigra_drm_modeset_init(struct drm_device *drm, u32 gamma_size)
 			}
 			rpi_firmware_put(fw);
 		} else {
-			drm_warn(drm, "rpi firmware node not found — no display handoff\n");
+			/* vc4_drv.c:390-399 goes on without the node, but the HVS
+			 * bind then fails (vc4_hvs.c:2730-2732), without a line. */
+			drm_err(drm, "rpi firmware node not found\n");
+			return -EINVAL;
 		}
 	}
 
@@ -4943,6 +5064,10 @@ int pigra_drm_modeset_init(struct drm_device *drm, u32 gamma_size)
 	 * is set here.
 	 */
 	ms->pipe.plane.possible_crtcs = drm_crtc_mask(&ms->pipe.crtc);
+	/* It also registers the encoder as DRM_MODE_ENCODER_NONE
+	 * (drm_simple_kms_helper.c:346-347). Nothing reads the type before
+	 * drm_dev_register; vc4's is TMDS (vc4_hdmi.c:3358-3361). */
+	ms->pipe.encoder.encoder_type = DRM_MODE_ENCODER_TMDS;
 	/* InfoFrame write on enable (pigra_encoder_atomic_enable). */
 	drm_encoder_helper_add(&ms->pipe.encoder, &pigra_encoder_helper_funcs);
 
@@ -4975,6 +5100,18 @@ int pigra_drm_modeset_init(struct drm_device *drm, u32 gamma_size)
 		return ret;
 
 	/*
+	 * deviation DEV-73: `video=HDMI-A-<n>:…e` forces a connector on without
+	 * a detect. On a head without an HDMI device the console would then put
+	 * both heads into one commit, which pigra_encoder_atomic_check refuses,
+	 * and the live head would stay dark. vc4 has no such connector and
+	 * ignores the option.
+	 */
+	if (!pigra_hdmi_present(0))
+		ms->connector.force = DRM_FORCE_OFF;
+	if (!pigra_hdmi_present(1))
+		ms->connector1.force = DRM_FORCE_OFF;
+
+	/*
 	 * SCDC scrambling: the retry work uses ctx->conn (inside `ms`) and its
 	 * conn->ddc adapter. drmm actions run in reverse order of registration
 	 * (list_add at drm_managed.c:123, forward walk in drm_managed_release
@@ -5005,15 +5142,15 @@ int pigra_drm_modeset_init(struct drm_device *drm, u32 gamma_size)
 					  PIGRA_DRM_HDMI_COMPATIBLE_INST1);
 	if (ret)
 		return ret;
-	ret = pigra_drm_hdmi_audio_init(drm, &b->audio[1], /*instance=*/1,
-					&ms->connector1,
-					PIGRA_DRM_HDMI_COMPATIBLE_INST1);
-	if (ret)
-		return ret;
-	/* As for instance 0. */
+	/* CEC, then audio, as for instance 0 (vc4_hdmi.c:3375, :3379). */
 	ret = pigra_drm_hdmi_cec_register(drm, &b->cec[1], /*instance=*/1,
 					  &ms->connector1,
 					  PIGRA_DRM_HDMI_COMPATIBLE_INST1);
+	if (ret)
+		return ret;
+	ret = pigra_drm_hdmi_audio_init(drm, &b->audio[1], /*instance=*/1,
+					&ms->connector1,
+					PIGRA_DRM_HDMI_COMPATIBLE_INST1);
 	if (ret)
 		return ret;
 
@@ -5025,6 +5162,7 @@ int pigra_drm_modeset_init(struct drm_device *drm, u32 gamma_size)
 	if (ret)
 		return ret;
 	ms->pipe1.plane.possible_crtcs = drm_crtc_mask(&ms->pipe1.crtc);
+	ms->pipe1.encoder.encoder_type = DRM_MODE_ENCODER_TMDS;
 	drm_encoder_helper_add(&ms->pipe1.encoder, &pigra_encoder_helper_funcs);
 	/* vc4_crtc.c:1453, as for the first CRTC. */
 	drm_crtc_attach_background_color_property(&ms->pipe1.crtc);
@@ -5045,9 +5183,9 @@ int pigra_drm_modeset_init(struct drm_device *drm, u32 gamma_size)
 	 * (i + 1, 1, VC4_NUM_OVERLAY_PLANES + 1) (:2961-2962); then one cursor
 	 * per CRTC, zpos (17, 1, 17), last, so that the plane-ID fallback puts it
 	 * on top (:2980-2995). The plane indices are: primaries 0-1, overlays
-	 * 2-17, cursors 18-19 (PIGRA_NUM_PLANE_OBJS). Upstream skips a plane
-	 * whose init fails (:2955-2956, :2987); here the bind fails, so the plane
-	 * set is always complete.
+	 * 2-17, cursors 18-19 (PIGRA_NUM_PLANE_OBJS). A plane whose init fails is
+	 * skipped (:2955-2956, :2987) and the later ones move down by one index;
+	 * the line is ours.
 	 */
 	{
 		const u32 all_crtcs = drm_crtc_mask(&ms->pipe.crtc) |
@@ -5079,8 +5217,11 @@ int pigra_drm_modeset_init(struct drm_device *drm, u32 gamma_size)
 						       ARRAY_SIZE(pigra_plane_formats),
 						       pigra_plane_modifiers,
 						       DRM_PLANE_TYPE_OVERLAY, NULL);
-			if (ret)
-				return ret;
+			if (ret) {
+				drm_err(drm, "overlay plane %u skipped: %d\n",
+					i, ret);
+				continue;
+			}
 			drm_plane_helper_add(p, &pigra_overlay_helper_funcs);
 			ret = pigra_plane_create_vc4_properties(p);
 			if (ret)
@@ -5101,8 +5242,11 @@ int pigra_drm_modeset_init(struct drm_device *drm, u32 gamma_size)
 						       ARRAY_SIZE(pigra_plane_formats),
 						       pigra_plane_modifiers,
 						       DRM_PLANE_TYPE_CURSOR, NULL);
-			if (ret)
-				return ret;
+			if (ret) {
+				drm_err(drm, "cursor plane of %s skipped: %d\n",
+					crtcs[i]->name, ret);
+				continue;
+			}
 			drm_plane_helper_add(p, &pigra_overlay_helper_funcs);
 			ret = pigra_plane_create_vc4_properties(p);
 			if (ret)
@@ -5127,7 +5271,7 @@ int pigra_drm_modeset_init(struct drm_device *drm, u32 gamma_size)
 	 * The desc's plane_idx indexes the Rust side's per-plane records, which
 	 * are sized PIGRA_NUM_PLANE_OBJS.
 	 */
-	if (drm->mode_config.num_total_plane != PIGRA_NUM_PLANE_OBJS) {
+	if (drm->mode_config.num_total_plane > PIGRA_NUM_PLANE_OBJS) {
 		drm_err(drm, "pigra-drm: %d planes registered, PIGRA_NUM_PLANE_OBJS is %d\n",
 			drm->mode_config.num_total_plane, PIGRA_NUM_PLANE_OBJS);
 		return -EINVAL;
@@ -5317,11 +5461,8 @@ int pigra_drm_modeset_init(struct drm_device *drm, u32 gamma_size)
 
 	/*
 	 * Request the EOF IRQ lines of both HVS channels, for the CTRL1.BGENB
-	 * update at the end of each frame (pigra_drm_hvs_eof_irq_ch). A failure
-	 * is not fatal: the background fill of that channel then does not follow
-	 * the commits.
+	 * update at the end of each frame and the sweep of the stale dlists
+	 * (pigra_drm_hvs_eof_irq_ch).
 	 */
-	pigra_drm_hvs_eof_ch0_request(drm, b);
-
-	return 0;
+	return pigra_drm_hvs_eof_request_all(drm, b);
 }

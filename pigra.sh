@@ -39,7 +39,7 @@ R=${PIGRA_TEST_ROOT:-}                  # root of every system path below; set b
 
 readonly KERNEL_URL=https://github.com/raspberrypi/linux.git
 readonly KERNEL_COMMIT=3e8f79254681ef05e03aa559d7c7ac5b2776ffa0      # rpi-7.4.y, Linux 7.4.0
-readonly RUST_TOOLCHAIN=1.99.1
+readonly RUST_TOOLCHAIN=1.101.0
 readonly KDIR_DEFAULT=$SELF_DIR/linux
 
 readonly DRIVERS="iommu drm v3d hevc"
@@ -736,7 +736,7 @@ self_test() {
         stub journalctl <<< 'case "$*" in *"-p err"*) cat "$ST/log-err" ;; *) cat "$ST/log" ;; esac'
         stub depmod <<< 'cd "$2/lib/modules/$3" && find . -name "*.ko" | sort > modules.dep'
         stub modprobe <<< 'for m in ${BAD_ORDER:+pigra_drm} pigra_iommu i2c-brcmstb ${BAD_ORDER:-pigra_drm} pigra_v3d pigra_hevc pisp-be; do echo "insmod /x/$m.ko"; done'
-        stub rustc <<< 'echo "rustc ${RUSTC_IS:-1.99.1} (58cf8f9c3 2026-10-13)"'
+        stub rustc <<< 'echo "rustc ${RUSTC_IS:-1.101.0} (4fe83d837 2026-12-22)"'
         stub bindgen <<< ':'
         stub gcc <<< ':'; stub bc <<< ':'; stub bison <<< ':'; stub flex <<< ':'; stub xz <<< ':'
         stub git <<< 'case "$*" in
@@ -793,15 +793,15 @@ esac; shift; done'
     echo old > "$f/dts/broadcom/bcm2711-rpi-4-b.dtb"
     for got in vc4-kms-v3d-pi5.dtbo overlay_map.dtb README; do echo "$got" > "$f/dts/overlays/$got"; done
     mkdir "$kdir"; t kernel-foreign-directory "$(run kernel)/$(says 'not a git tree')" 2/yes; rmdir "$kdir"
-    t kernel-wrong-rustc "$(RUSTC_IS=1.98.0 run kernel)/$(says 'want 1.99.1')/$(ls "$kdir" 2> /dev/null)" 2/yes/
+    t kernel-wrong-rustc "$(RUSTC_IS=1.98.0 run kernel)/$(says 'want 1.101.0')/$(ls "$kdir" 2> /dev/null)" 2/yes/
     mkdir -p "$kdir/.git" && cp -R "$kdir.template"/* "$kdir/"
     t kernel-option-lost "$(LOSE=RUST run kernel)/$(says 'CONFIG_RUST is not set, want y')" 1/yes
     t kernel-selected-option-lost "$(LOSE=DRM_SCHED run kernel)/$(says 'CONFIG_DRM_SCHED is not set, want any')" 1/yes
     t kernel-runs "$(run kernel)/$(cat "$kdir/.git/head")" "0/$KERNEL_COMMIT"
     t kernel-localversion "$(grep -c '^CONFIG_LOCALVERSION="-v8-16k-pigra"$' "$kdir/.config")" 1
     echo 0123 > "$kdir/.git/head"; t kernel-other-commit "$(run kernel)/$(says 'is at 0123')" 2/yes
-    echo 'CONFIG_RUSTC_VERSION_TEXT="rustc 1.99.1 (58cf8f9c3 2026-10-13)"' >> "$kdir/.config"
-    t build-other-rustc "$(RUSTC_IS=1.99.2 run build)/$(says 'the kernel was built by')" 2/yes
+    echo 'CONFIG_RUSTC_VERSION_TEXT="rustc 1.101.0 (4fe83d837 2026-12-22)"' >> "$kdir/.config"
+    t build-other-rustc "$(RUSTC_IS=1.101.1 run build)/$(says 'the kernel was built by')" 2/yes
     t build-runs "$(run build)/$(cat "$repo/kernel/hevc/pigra_hevc.ko")/$(cat "$repo/kernel/iommu/pigra-iommu.dtbo")" "0/vermagic=$rel SMP/dtbo"
 
     # ---- a board with Raspberry Pi OS

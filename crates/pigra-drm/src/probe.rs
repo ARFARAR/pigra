@@ -58,7 +58,7 @@ pub fn probe<H: MmioBankRead>(hub_bank: &H, dt_gen: u32) -> Result<V3dInfo, Prob
     let va_field = (mmu_debug & mmu::debug_info::VA_WIDTH_MASK) >> mmu::debug_info::VA_WIDTH_SHIFT;
     // No C counterpart: v3d_drv.c:403-411 computes the widths
     // unconditionally. This check guarantees `va_width >= 32`, so
-    // `irq::handle_hub`'s `vio_addr << (va_width - 32)` cannot wrap.
+    // `irq::read_mmu_violation`'s `vio_addr << (va_width - 32)` cannot wrap.
     if va_field < mmu::debug_info::MIN_ADDR_WIDTH_FIELD
         || pa_field < mmu::debug_info::MIN_ADDR_WIDTH_FIELD
     {

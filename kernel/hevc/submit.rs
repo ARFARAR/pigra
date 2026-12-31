@@ -108,9 +108,30 @@ pub(crate) static HEVC_WATCHDOG_DEFERRED: AtomicU32 = AtomicU32::new(0);
 /// frame only or on every frame. Eight lines per site do.
 const HEVC_REJECT_LOG_BUDGET: u32 = 8;
 
-/// `debug` module parameter level at which upstream prints "Missing unused
-/// DPB ent": `hevc_d_dbg(2, ...)`, hevc_d_h265.c:1904-1906.
+/// `debug` module parameter level at which upstream prints that a buffer has
+/// grown: `hevc_d_dbg(1, ...)`, hevc_d_h265.c:286, :2140, :2152.
+const HEVC_DBG_LEVEL_REALLOC: core::ffi::c_int = 1;
+/// The level of the result of a Phase 1 with a full buffer, "Post wait":
+/// `hevc_d_dbg(2, ...)`, hevc_d_h265.c:2177.
+const HEVC_DBG_LEVEL_EXHAUSTED: core::ffi::c_int = 2;
+/// The level of "Missing unused DPB ent": `hevc_d_dbg(2, ...)`,
+/// hevc_d_h265.c:1904-1906.
 const HEVC_DBG_LEVEL_UNUSED_DPB: core::ffi::c_int = 2;
+
+/// A line of upstream's `hevc_d_dbg(level, ...)` prints now: at that `debug`
+/// level, and under `verbose` like every other trace line of this module.
+fn dbg_enabled(level: core::ffi::c_int) -> bool {
+    // SAFETY: argument-less C reader of a module parameter (`READ_ONCE`), any
+    // context.
+    crate::verbose::enabled() || unsafe { crate::v4l2::pigra_hevc_c_debug_level() } >= level
+}
+
+/// The slot number of a job that holds no command buffer and no PU/Coeff slot
+/// (`pigra_hevc_rs_queue_refused`): past every real one.
+pub(crate) const HEVC_NO_SLOT: u8 = u8::MAX;
+const _: () = assert!(
+    HEVC_DEC_ENV_COUNT <= HEVC_NO_SLOT as usize && HEVC_P2BUF_COUNT <= HEVC_NO_SLOT as usize
+);
 
 /// Upstream's `v4l2_warn` before `goto fail`: report a decode gate that
 /// abandons the frame without arming the hardware, then let the caller return
@@ -140,7 +161,7 @@ macro_rules! reject_warn {
 /// derived from the stream, enough for the legitimate cause: a CTB-row count
 /// far from what the `wxh` heuristic assumes, such as a WPP stream one CTB
 /// wide. A stream that needs more is malformed, and its frame is completed
-/// with ERROR.
+/// with ERROR (deviation DEV-150).
 pub(crate) const HEVC_P1_REALLOC_MAX_RETRIES: u32 = 8;
 
 /// Module-static `Arc<HevcDevres>` for the HEVC MMIO bank.
@@ -1076,7 +1097,7 @@ unsafe fn prepare_job(
     // above it fires only when the CAPTURE format grew after
     // STREAMON(OUTPUT). A PU/Coeff pool that turns out too small for a frame
     // is another condition: it shows up as STATUS_{PU,COEFF}_EXHAUSTED, and
-    // `pool_realloc_exhausted` handles it.
+    // `pool_realloc_exhausted` handles it. Deviation DEV-149.
     let stream_w = pools.width;
     let stream_h = pools.height;
     if pic_w > stream_w || pic_h > stream_h {
@@ -1190,14 +1211,16 @@ unsafe fn prepare_job(
         cmd_slot.dma.store(new_dma, Ordering::Release);
         cmd_slot.max.store(new_max as usize, Ordering::Release);
         // Upstream's hevc_d_dbg(1, "cmd buffer realloc from %u to %u")
-        // (:282-283), under `verbose` here: a handful per stream (power-of-two
-        // steps x HEVC_DEC_ENV_COUNT buffers).
-        pr_verbose!(
-            "pigra-hevc: cmd buffer {} realloc from {} to {}\n",
-            cmd_i,
-            old_max,
-            new_max,
-        );
+        // (:286-287): a handful per stream (power-of-two steps x
+        // HEVC_DEC_ENV_COUNT buffers).
+        if dbg_enabled(HEVC_DBG_LEVEL_REALLOC) {
+            pr_info!(
+                "pigra-hevc: cmd buffer {} realloc from {} to {}\n",
+                cmd_i,
+                old_max,
+                new_max,
+            );
+        }
         // SAFETY: `new_cpu` is the kernel-mapped (attrs 0), page-aligned (so
         // u64-aligned) buffer of `new_max` u64 entries the C side just
         // allocated and filled with the old list; this `dec_env` is ours
@@ -1598,7 +1621,8 @@ fn arm_phase2(
 /// threaded IRQ handler takes the job from there.
 ///
 /// Returns 0 when the job is queued, or a negative errno; the caller must
-/// then complete the frame with ERROR.
+/// then offer the frame to [`pigra_hevc_rs_queue_refused`], and complete it
+/// with ERROR itself when that does not take it.
 ///
 /// Call only from `pigra_hevc_device_run`, in the m2m worker's process
 /// context, with the OUTPUT and CAPTURE buffers already pulled off their m2m
@@ -1986,8 +2010,8 @@ unsafe fn arm_async_inner(
             // colmv slot (dpb_colmv_dma 0). Upstream fails that frame too:
             // "Missing DPB ent for col", "P2 may explode on bad data", `goto
             // fail` (hevc_d_h265.c:1973-1979), and the trigger completes both
-            // buffers with ERROR (:1987-1990, :2239-2242). Here the shim does
-            // that on the errno.
+            // buffers with ERROR (:1987-1990, :2239-2242). Here the errno
+            // leads there (`pigra_hevc_rs_queue_refused`).
             if let Some(idx) = col_idx {
                 let i = idx as usize;
                 if i < crate::mirror::v4l2_hevc::DPB_ENTRIES_NUM_MAX
@@ -2178,8 +2202,8 @@ unsafe fn arm_async_inner(
 
     if should_arm_p1 {
         if let Err(e) = arm_p1_job(&guard[our_idx]) {
-            // The C caller completes both buffers and the request on `Err`; a
-            // job left in the queue would be completed twice. See
+            // On `Err` the C caller sees to the completion of the frame; a job
+            // left in the queue would be completed twice. See
             // `unwind_unarmed_push`.
             unwind_unarmed_push(&mut guard, our_idx);
             return Err(e);
@@ -2206,10 +2230,10 @@ unsafe fn arm_async_inner(
 /// A job in `IN_FLIGHT_QUEUE` is completed exactly once, by the IRQ thread
 /// (`PopCompleteDone`/`PopCompleteError`) or by the watchdog, each of which
 /// does `buf_done`, `media_request_manual_complete` and `job_finish` for the
-/// job it pops. The C caller of `pigra_hevc_rs_arm_async` does the same
-/// itself on an `Err` (`pigra_hevc_device_run`, the `if (ret)` leg). A job
-/// left queued after an `Err` would be completed twice: vb2 `WARN_ON(vb->state
-/// != ACTIVE)`, mc-request.c:516 (`WARN_ON_ONCE(!req->manual_completion)`)
+/// job it pops. On an `Err` the C caller of `pigra_hevc_rs_arm_async` queues
+/// the frame again as a refused one or does the same itself
+/// (`pigra_hevc_device_run`, the `if (ret)` legs). A job left queued after an
+/// `Err` would be completed twice: vb2 `WARN_ON(vb->state != ACTIVE)`, mc-request.c:516 (`WARN_ON_ONCE(!req->manual_completion)`)
 /// and a second `media_request_put`.
 ///
 /// # Why by index
@@ -2231,6 +2255,114 @@ fn unwind_unarmed_push(queue: &mut InFlightJobs, our_idx: usize) {
         // SAFETY: C helper is ready-gated + sleep-free.
         unsafe { crate::v4l2::pigra_hevc_c_watchdog_cancel() };
     }
+}
+
+/// A frame that [`pigra_hevc_rs_arm_async`] has just refused: put it behind
+/// the older frames in the queue, where `PopCompleteError` completes it with
+/// ERROR when its turn comes ([`crate::mirror::pipeline::on_refused`]).
+///
+/// Returns 1 when the frame is queued. Its buffers, its request and its
+/// `job_finish` then belong to the pipeline, and may be completed before this
+/// function returns. Returns 0 when no frame is in front of it (every older
+/// one has been completed, because that is done under the queue lock) or when
+/// it cannot be queued: the caller completes it now.
+///
+/// The job has no slots and never reaches the hardware. It does not schedule
+/// the watchdog: the jobs in front of it have one pending, and a refused job
+/// at the head is completed in the same event. Its `job_finish` follows the
+/// rule of `arm_async_inner`.
+///
+/// # Safety
+///
+/// As for [`pigra_hevc_rs_arm_async`], with the same handles and inside the
+/// same liveness gate. Sleeps.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn pigra_hevc_rs_queue_refused(
+    ctx_ptr: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+    src_vb_ptr: *mut core::ffi::c_void,
+    dst_vb_ptr: *mut core::ffi::c_void,
+    src_req: *mut core::ffi::c_void,
+) -> core::ffi::c_int {
+    use crate::mirror::pipeline::{on_refused, Refusal};
+    /// The two answers, as v4l2_shim.h gives them.
+    const CALLER_COMPLETES: core::ffi::c_int = 0;
+    const QUEUED: core::ffi::c_int = 1;
+
+    let queue_raw = IN_FLIGHT_QUEUE.load(Ordering::Acquire);
+    if queue_raw.is_null() {
+        return CALLER_COMPLETES;
+    }
+    // SAFETY: the lifetime rules on `HEVC_DEVRES` — inside the live gate.
+    let queue: &InFlightQueue = unsafe { &*queue_raw };
+    let stream: *const StreamPools = stream.cast();
+    // SAFETY: this ctx's stream handle, live for the call as in
+    // `arm_async_inner`, or null (a frame refused for the lack of it).
+    if let Some(pools) = unsafe { stream.as_ref() } {
+        // Lowered by the job's `Drop`, as in `prepare_job`.
+        pools.jobs.fetch_add(1, Ordering::AcqRel);
+    }
+    let no_dma = [0u64; crate::mirror::v4l2_hevc::DPB_ENTRIES_NUM_MAX];
+    let job = KBox::new(
+        crate::job::PigraHevcJob {
+            ctx_ptr,
+            src_vb_ptr,
+            dst_vb_ptr,
+            src_req,
+            cmd_dma: 0,
+            cmd_idx: HEVC_NO_SLOT,
+            cmd_len: 0,
+            pu_dma: 0,
+            pu_stride: 0,
+            coeff_dma: 0,
+            coeff_stride: 0,
+            p2buf_idx: HEVC_NO_SLOT,
+            stream,
+            phase2_frame: Default::default(),
+            ctb_height: 0,
+            dpb_y_dma: no_dma,
+            dpb_uv_dma: no_dma,
+            chroma_off: None,
+            dpb_colmv_dma: no_dma,
+            frame_colmv_dma: 0,
+            mk_aux: false,
+            frame_aux: HEVC_COLMV_NO_REF,
+            col_aux: HEVC_COLMV_NO_REF,
+            dpbno_col: None,
+            armed_at: kernel::time::Instant::<kernel::time::Monotonic>::now(),
+            state: AtomicU32::new(crate::job::JOB_STATE_P1_ERRORED),
+            finish_deferred: core::sync::atomic::AtomicBool::new(false),
+            finish_issued: core::sync::atomic::AtomicBool::new(false),
+            p1_us: AtomicU32::new(0),
+            p1_status: AtomicU32::new(0),
+            p1_realloc_count: AtomicU32::new(0),
+            hw_armed_ns: AtomicU64::new(0),
+        },
+        GFP_KERNEL,
+    );
+    let Ok(job) = job else {
+        reject_warn!("pigra_hevc: no memory to queue a refused frame, completing it now\n");
+        return CALLER_COMPLETES;
+    };
+
+    let mut guard = queue.lock();
+    if on_refused(guard.len()) == Refusal::CompleteNow {
+        return CALLER_COMPLETES;
+    }
+    if guard.push(job, GFP_ATOMIC).is_err() {
+        reject_warn!("pigra_hevc: cannot queue a refused frame, completing it now\n");
+        return CALLER_COMPLETES;
+    }
+    // hevc_d_h265.c:2404-2406, as in `arm_async_inner`.
+    let early = guard.len() < HEVC_PIPELINE_DEPTH;
+    if let Some(job) = guard.last() {
+        if early {
+            try_issue_finish(job);
+        } else {
+            job.finish_deferred.store(true, Ordering::Release);
+        }
+    }
+    QUEUED
 }
 
 /// Layout of `struct pigra_hevc_stream_desc` (v4l2_shim.h). Field order and
@@ -2357,13 +2489,14 @@ pub(crate) fn phase1_check(job: &crate::job::PigraHevcJob) -> Result<P1Outcome> 
         // The masked bits for `pool_realloc_exhausted`, upstream's
         // `de->p1_status` (hevc_d_h265.c:2174).
         job.p1_status.store(exhaust, Ordering::Release);
-        // Normal use: the pool grows and Phase 1 runs again. Upstream prints
-        // nothing here (hevc_d_h265.c:2019-2021).
-        dev_verbose!(
-            dev,
-            "pigra_hevc: phase1 exhausted (async): status={:#x}\n",
-            status_rb,
-        );
+        // Normal use: the pool grows and Phase 1 runs again.
+        if dbg_enabled(HEVC_DBG_LEVEL_EXHAUSTED) {
+            dev_info!(
+                dev,
+                "pigra_hevc: phase1 exhausted (async): status={:#x}\n",
+                status_rb,
+            );
+        }
         return Ok(P1Outcome::Exhausted(exhaust));
     }
     // Upstream's `return -1` leg (hevc_d_h265.c:2023), here `EIO`. Counted,
@@ -2404,10 +2537,11 @@ pub(crate) fn arm_p2_head(job: &crate::job::PigraHevcJob) -> Result<()> {
 
 /// Issue `pigra_hevc_c_job_finish` for `job`, at most once.
 ///
-/// Five paths come here: the early finish in [`arm_async_inner`], and
-/// `IssueDeferredFinish`, `PopCompleteDone`, `PopCompleteError` and the
-/// watchdog expiry ([`pigra_hevc_rs_watchdog_expired`]). The `swap` on
-/// `finish_issued` lets only the first of them reach `v4l2_m2m_job_finish`.
+/// These paths come here: the early finish in [`arm_async_inner`] and
+/// [`pigra_hevc_rs_queue_refused`], `IssueDeferredFinish`, `PopCompleteDone`,
+/// `PopCompleteError`, the unbind's leftovers and the watchdog expiry
+/// ([`pigra_hevc_rs_watchdog_expired`]). The `swap` on `finish_issued` lets
+/// only the first of them reach `v4l2_m2m_job_finish`.
 ///
 /// # Safety
 /// `job` is a live borrow: either of a job still in the locked in-flight
@@ -2574,14 +2708,15 @@ pub(crate) fn pool_realloc_exhausted(job: &crate::job::PigraHevcJob) -> Result<P
         // `ctx->{pu,coeff}_size_max = hwbuf->size` (hevc_d_h265.c:2139, :2151).
         size_max_cell.store(new_size, Ordering::Release);
         // Upstream's hevc_d_dbg(1, "%s: PU realloc (%zx) OK")
-        // (hevc_d_h265.c:2140-2141), under `verbose` here: once per exhaustion,
-        // not per frame.
-        dev_verbose!(
-            dev,
-            "pigra_hevc: phase1_thread: {} realloc ({:x}) OK\n",
-            label,
-            new_size,
-        );
+        // (hevc_d_h265.c:2140-2141): once per exhaustion, not per frame.
+        if dbg_enabled(HEVC_DBG_LEVEL_REALLOC) {
+            dev_info!(
+                dev,
+                "pigra_hevc: phase1_thread: {} realloc ({:x}) OK\n",
+                label,
+                new_size,
+            );
+        }
         Ok((new_dma, new_size))
     };
 

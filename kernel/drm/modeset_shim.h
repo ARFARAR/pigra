@@ -404,6 +404,28 @@ unsigned long pigra_drm_hvs_rmw_lock_irqsave(void);
 void pigra_drm_hvs_rmw_unlock_irqrestore(unsigned long flags);
 
 /*
+ * The lock of the dlist, LBM and UPM pools (plane_alloc.rs), taken by the
+ * end-of-frame IRQ too. Hard-IRQ safe; takes no other lock of this driver.
+ */
+unsigned long pigra_drm_hvs_mm_lock_irqsave(void);
+void pigra_drm_hvs_mm_unlock_irqrestore(unsigned long flags);
+
+/*
+ * The work that frees stale dlists. _queue: any context, the pool lock held;
+ * once the caller has stopped queueing, _cancel (may sleep, no lock held) ends it.
+ */
+void pigra_drm_dlist_sweep_queue(void);
+void pigra_drm_dlist_sweep_cancel(void);
+
+/*
+ * The mutex of HVS channel @channel (< PIGRA_NUM_HVS_CHANNELS) over its flush
+ * and the async writers of its planes' words (plane_update.rs). May sleep; the
+ * pool lock nests inside it.
+ */
+void pigra_drm_flush_lock(u32 channel);
+void pigra_drm_flush_unlock(u32 channel);
+
+/*
  * Unbind (PinnedDrop, driver.rs), after pigra_drm_hw_kill: complete every async
  * page flip of the current bind that still waits for its producer fence, then
  * flush the CRTCs' async-flip queues. The fence callbacks are removed, so none

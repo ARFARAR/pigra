@@ -72,13 +72,15 @@ fn packet_id(type_byte: u8) -> Result<u32, HdmiError> {
 /// - `lock` — `vc4_hdmi->hw_lock`, held over the RMW only (vc4_hdmi.c:622-625).
 /// - `type_byte` — HDMI infoframe type byte (must be in `[0x80, 0x8f]`).
 /// - `poll` — when `true`, poll `RAM_PACKET_STATUS` until the bit is clear.
-/// - `max_iters` — poll budget (ignored if `poll = false`).
+/// - `wait` — upstream's `wait_for(cond, 100)` (vc4_hdmi.c:628), the caller's because this crate
+///   has no clock: it calls the condition until that is true or the time is up and returns whether
+///   it was true. Not called if `poll = false`.
 pub fn stop_packet<C: MmioBank, L: HwLock>(
     hdmi_core: &C,
     lock: &L,
     type_byte: u8,
     poll: bool,
-    max_iters: u32,
+    wait: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
 ) -> Result<(), HdmiError> {
     let id = packet_id(type_byte)?;
     let bit = 1u32 << id;
@@ -89,14 +91,9 @@ pub fn stop_packet<C: MmioBank, L: HwLock>(
         hdmi_core.write32(RAM_PACKET_CONFIG, cfg & !bit);
     });
 
-    if poll {
-        // wait_for(!(STATUS & BIT(packet_id)), 100) — vc4_hdmi.c:628–629
-        for _ in 0..max_iters {
-            if hdmi_core.read32(RAM_PACKET_STATUS) & bit == 0 {
-                return Ok(());
-            }
-        }
-        return Err(HdmiError::TimeoutWaitingForPacketStop { iters: max_iters });
+    // wait_for(!(STATUS & BIT(packet_id)), 100) — vc4_hdmi.c:628–629
+    if poll && !wait(&mut || hdmi_core.read32(RAM_PACKET_STATUS) & bit == 0) {
+        return Err(HdmiError::TimeoutWaitingForPacketStop);
     }
 
     Ok(())
@@ -120,8 +117,8 @@ pub fn stop_packet<C: MmioBank, L: HwLock>(
 ///   write + per-packet enable (vc4_hdmi.c:700-730), not over the polls.
 /// - `type_byte` — HDMI infoframe type byte (must be in `[0x80, 0x8f]`).
 /// - `payload` — infoframe bytes; must be `<= PACKET_SIZE` (31) bytes.
-/// - `max_iters_stop` — poll budget for the packet-stop wait.
-/// - `max_iters_start` — poll budget for the packet-start wait.
+/// - `wait` — upstream's `wait_for(cond, 100)`, as in [`stop_packet`]; called for the packet stop
+///   and for the packet start (vc4_hdmi.c:628, :732).
 /// - `on_ram_packets_disabled` — upstream's `WARN_ONCE` (vc4_hdmi.c:690-692):
 ///   called once, before the stop, iff `RAM_PACKET_CONFIG` lacks
 ///   `VC4_HDMI_RAM_PACKET_ENABLE`. The caller owns the once-per-boot policy.
@@ -130,17 +127,13 @@ pub fn stop_packet<C: MmioBank, L: HwLock>(
 /// write, per-packet enable and start poll run as with it set, and the result is what the two
 /// `RAM_PACKET_STATUS` polls report (upstream only warns, :690-692; test
 /// `ram_off_warns_once_and_writes_the_same_sequence`).
-// The eighth parameter is the lock: bundling it with the banks into a struct would diverge from
-// upstream's call shape for one caller.
-#[allow(clippy::too_many_arguments)]
 pub fn write_infoframe<C: MmioBank, R: MmioBank, L: HwLock>(
     hdmi_core: &C,
     ram: &R,
     lock: &L,
     type_byte: u8,
     payload: &[u8],
-    max_iters_stop: u32,
-    max_iters_start: u32,
+    wait: impl Fn(&mut dyn FnMut() -> bool) -> bool,
     on_ram_packets_disabled: impl FnOnce(),
 ) -> Result<(), HdmiError> {
     let id = packet_id(type_byte)?;
@@ -160,7 +153,7 @@ pub fn write_infoframe<C: MmioBank, R: MmioBank, L: HwLock>(
     }
 
     // Stop the packet first (vc4_hdmi.c:694)
-    stop_packet(hdmi_core, lock, type_byte, true, max_iters_stop)?;
+    stop_packet(hdmi_core, lock, type_byte, true, &wait)?;
 
     // Copy payload into a zero-initialised one-slot buffer (vc4_hdmi.c:674,
     // :688). The highest byte read is buffer[30] (w0 of i = 28; w1 of i = 28
@@ -215,15 +208,12 @@ pub fn write_infoframe<C: MmioBank, R: MmioBank, L: HwLock>(
         hdmi_core.write32(RAM_PACKET_CONFIG, cfg | bit);
     });
 
-    // Poll STATUS until bit is set (vc4_hdmi.c:732–733)
-    for _ in 0..max_iters_start {
-        if hdmi_core.read32(RAM_PACKET_STATUS) & bit != 0 {
-            return Ok(());
-        }
+    // Wait until the STATUS bit is set (vc4_hdmi.c:732–733)
+    if wait(&mut || hdmi_core.read32(RAM_PACKET_STATUS) & bit != 0) {
+        Ok(())
+    } else {
+        Err(HdmiError::TimeoutWaitingForPacketStart)
     }
-    Err(HdmiError::TimeoutWaitingForPacketStart {
-        iters: max_iters_start,
-    })
 }
 
 /// Disable one infoframe packet slot.
@@ -235,14 +225,14 @@ pub fn write_infoframe<C: MmioBank, R: MmioBank, L: HwLock>(
 /// - `hdmi_core` — HDMI core region bank (`VC4_HDMI_REG`).
 /// - `lock` — `vc4_hdmi->hw_lock`, for the stop's RMW.
 /// - `type_byte` — HDMI infoframe type byte (must be in `[0x80, 0x8f]`).
-/// - `max_iters` — poll budget for the packet-stop wait.
+/// - `wait` — as in [`stop_packet`].
 pub fn clear_infoframe<C: MmioBank, L: HwLock>(
     hdmi_core: &C,
     lock: &L,
     type_byte: u8,
-    max_iters: u32,
+    wait: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
 ) -> Result<(), HdmiError> {
-    stop_packet(hdmi_core, lock, type_byte, true, max_iters)
+    stop_packet(hdmi_core, lock, type_byte, true, wait)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -261,12 +251,17 @@ mod tests {
     use pigra_test_bank::{RecordingBank, StatefulBank};
     use std::collections::HashMap;
 
+    /// A `wait` that tests the condition at most `n` times.
+    fn reads(n: u32) -> impl Fn(&mut dyn FnMut() -> bool) -> bool {
+        move |cond| (0..n).any(|_| cond())
+    }
+
     // ── type_byte validation ──────────────────────────────────────────────────
 
     #[test]
     fn type_byte_below_0x80_is_invalid() {
         let core = RecordingBank::new();
-        let result = stop_packet(&core, &Unlocked, 0x7f, false, 1);
+        let result = stop_packet(&core, &Unlocked, 0x7f, false, reads(1));
         assert_eq!(
             result,
             Err(HdmiError::InvalidInfoframeType { type_byte: 0x7f })
@@ -277,7 +272,7 @@ mod tests {
     fn type_byte_0x80_is_valid_id0() {
         // id = 0, bit = 1; the CONFIG read returns 0, so the write is 0 & !1 = 0.
         let core = RecordingBank::new();
-        let result = stop_packet(&core, &Unlocked, 0x80, false, 1);
+        let result = stop_packet(&core, &Unlocked, 0x80, false, reads(1));
         assert!(result.is_ok());
         let writes = core.writes.borrow();
         assert_eq!(writes.len(), 1);
@@ -288,14 +283,14 @@ mod tests {
     #[test]
     fn type_byte_0x8f_is_valid_id15() {
         let core = RecordingBank::new();
-        let result = stop_packet(&core, &Unlocked, 0x8f, false, 1);
+        let result = stop_packet(&core, &Unlocked, 0x8f, false, reads(1));
         assert!(result.is_ok());
     }
 
     #[test]
     fn type_byte_0x90_is_invalid_id16() {
         let core = RecordingBank::new();
-        let result = stop_packet(&core, &Unlocked, 0x90, false, 1);
+        let result = stop_packet(&core, &Unlocked, 0x90, false, reads(1));
         assert_eq!(
             result,
             Err(HdmiError::InvalidInfoframeType { type_byte: 0x90 })
@@ -305,7 +300,7 @@ mod tests {
     #[test]
     fn type_byte_0xff_is_invalid() {
         let core = RecordingBank::new();
-        let result = stop_packet(&core, &Unlocked, 0xff, false, 1);
+        let result = stop_packet(&core, &Unlocked, 0xff, false, reads(1));
         assert_eq!(
             result,
             Err(HdmiError::InvalidInfoframeType { type_byte: 0xff })
@@ -318,7 +313,7 @@ mod tests {
     fn stop_packet_no_poll_writes_config_only() {
         // CONFIG read = 0, poll=false: exactly one write, no STATUS reads
         let core = RecordingBank::new();
-        stop_packet(&core, &Unlocked, 0x82, false, 100).unwrap();
+        stop_packet(&core, &Unlocked, 0x82, false, reads(100)).unwrap();
         let writes = core.writes.borrow();
         assert_eq!(writes.len(), 1, "exactly one write to CONFIG");
         assert_eq!(writes[0].0, RAM_PACKET_CONFIG);
@@ -332,7 +327,7 @@ mod tests {
         let mut init = HashMap::new();
         init.insert(RAM_PACKET_CONFIG, 0xffff_ffff);
         let core = StatefulBank::new(init, |_, _, cur, _| cur);
-        stop_packet(&core, &Unlocked, 0x82, false, 1).unwrap();
+        stop_packet(&core, &Unlocked, 0x82, false, reads(1)).unwrap();
         // id=2, bit=4; 0xffff_ffff & !4 = 0xffff_fffb
         let writes = core.writes.borrow();
         assert_eq!(writes[0].1, 0xffff_fffb);
@@ -344,7 +339,7 @@ mod tests {
     fn stop_packet_with_poll_status_clear_immediately() {
         // STATUS reads as 0 immediately: success after 1 read
         let core = RecordingBank::new(); // reads always 0
-        stop_packet(&core, &Unlocked, 0x82, true, 10).unwrap();
+        stop_packet(&core, &Unlocked, 0x82, true, reads(10)).unwrap();
         // One write to CONFIG; STATUS is 0 on first read
         let writes = core.writes.borrow();
         assert_eq!(writes.len(), 1);
@@ -362,7 +357,7 @@ mod tests {
                 0
             }
         });
-        stop_packet(&core, &Unlocked, 0x82, true, 10).unwrap();
+        stop_packet(&core, &Unlocked, 0x82, true, reads(10)).unwrap();
         // Should succeed after 4th read (idx=3 returns 0 for STATUS)
     }
 
@@ -371,11 +366,8 @@ mod tests {
         // STATUS always has BIT(2) set: timeout
         let bit: u32 = 1 << 2;
         let core = StatefulBank::new(HashMap::new(), move |_, _, _cur, _| bit);
-        let result = stop_packet(&core, &Unlocked, 0x82, true, 5);
-        assert_eq!(
-            result,
-            Err(HdmiError::TimeoutWaitingForPacketStop { iters: 5 })
-        );
+        let result = stop_packet(&core, &Unlocked, 0x82, true, reads(5));
+        assert_eq!(result, Err(HdmiError::TimeoutWaitingForPacketStop));
     }
 
     // ── payload-too-long ──────────────────────────────────────────────────────
@@ -385,7 +377,7 @@ mod tests {
         let core = RecordingBank::new();
         let ram = RecordingBank::new();
         let payload = [0u8; PACKET_SIZE + 1];
-        let result = write_infoframe(&core, &ram, &Unlocked, 0x82, &payload, 10, 10, || {});
+        let result = write_infoframe(&core, &ram, &Unlocked, 0x82, &payload, reads(10), || {});
         assert_eq!(
             result,
             Err(HdmiError::InfoframeTooLong {
@@ -430,8 +422,7 @@ mod tests {
             &Unlocked,
             0x84,
             &payload,
-            10,
-            10,
+            reads(10),
             || warned.set(warned.get() + 1),
         );
         assert_eq!(r_off, Ok(()));
@@ -445,9 +436,15 @@ mod tests {
         let on_warned = std::cell::Cell::new(0u32);
         let core_on = echo_core(bit);
         let ram_on = RecordingBank::new();
-        let r_on = write_infoframe(&core_on, &ram_on, &Unlocked, 0x84, &payload, 10, 10, || {
-            on_warned.set(on_warned.get() + 1)
-        });
+        let r_on = write_infoframe(
+            &core_on,
+            &ram_on,
+            &Unlocked,
+            0x84,
+            &payload,
+            reads(10),
+            || on_warned.set(on_warned.get() + 1),
+        );
         assert_eq!(r_on, Ok(()));
         assert_eq!(on_warned.get(), 0);
         assert_eq!(*ram_off.writes.borrow(), *ram_on.writes.borrow());
@@ -462,13 +459,10 @@ mod tests {
         let warned = std::cell::Cell::new(false);
         let core = StatefulBank::new(HashMap::new(), |_, _, cur, _| cur);
         let ram = RecordingBank::new();
-        let result = write_infoframe(&core, &ram, &Unlocked, 0x84, &[0u8; 4], 10, 3, || {
+        let result = write_infoframe(&core, &ram, &Unlocked, 0x84, &[0u8; 4], reads(3), || {
             warned.set(true)
         });
-        assert_eq!(
-            result,
-            Err(HdmiError::TimeoutWaitingForPacketStart { iters: 3 })
-        );
+        assert_eq!(result, Err(HdmiError::TimeoutWaitingForPacketStart));
         assert!(warned.get());
         assert_eq!(ram.writes.borrow().len(), PACKET_STRIDE / 4);
     }
@@ -480,7 +474,7 @@ mod tests {
         let core = RecordingBank::new(); // RAM_PACKET_CONFIG reads 0
         let ram = RecordingBank::new();
         let payload = [0u8; PACKET_SIZE + 1];
-        let result = write_infoframe(&core, &ram, &Unlocked, 0x84, &payload, 10, 10, || {
+        let result = write_infoframe(&core, &ram, &Unlocked, 0x84, &payload, reads(10), || {
             panic!("hook must not run")
         });
         assert!(matches!(result, Err(HdmiError::InfoframeTooLong { .. })));
@@ -512,8 +506,7 @@ mod tests {
             &Unlocked,
             0x82,
             &[1u8, 2, 3, 4, 5, 6, 7],
-            10,
-            10,
+            reads(10),
             || {},
         );
         assert!(result.is_ok(), "expected ok, got {:?}", result);
@@ -547,7 +540,16 @@ mod tests {
         let payload: [u8; 13] = [
             0x82, 0x02, 0x0d, 0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
         ];
-        write_infoframe(&core, &ram_bank, &Unlocked, 0x82, &payload, 10, 10, || {}).unwrap();
+        write_infoframe(
+            &core,
+            &ram_bank,
+            &Unlocked,
+            0x82,
+            &payload,
+            reads(10),
+            || {},
+        )
+        .unwrap();
 
         // Verify RAM writes: slot starts at RAM_PACKET_START + PACKET_STRIDE * 2
         let slot_base = RAM_PACKET_START + PACKET_STRIDE * id;
@@ -594,7 +596,16 @@ mod tests {
         });
         let ram_bank = RecordingBank::new();
         let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
-        write_infoframe(&core, &ram_bank, &Unlocked, 0x81, &payload, 10, 10, || {}).unwrap();
+        write_infoframe(
+            &core,
+            &ram_bank,
+            &Unlocked,
+            0x81,
+            &payload,
+            reads(10),
+            || {},
+        )
+        .unwrap();
 
         let writes = ram_bank.writes.borrow();
         // 2 data writes (i=0) + 7 zero-fill writes at +8..+32 = 9 total.
@@ -640,7 +651,16 @@ mod tests {
         let core = echo_core(1 << id);
         let ram_bank = RecordingBank::new();
         let payload: [u8; 31] = core::array::from_fn(|k| k as u8 + 1);
-        write_infoframe(&core, &ram_bank, &Unlocked, 0x80, &payload, 10, 10, || {}).unwrap();
+        write_infoframe(
+            &core,
+            &ram_bank,
+            &Unlocked,
+            0x80,
+            &payload,
+            reads(10),
+            || {},
+        )
+        .unwrap();
 
         let b = |k: usize| u32::from(payload[k]);
         let slot_base = RAM_PACKET_START + PACKET_STRIDE * id;
@@ -667,7 +687,15 @@ mod tests {
         let core = RecordingBank::new();
         let ram_bank = RecordingBank::new();
         let payload = [0xabu8; PACKET_STRIDE];
-        let result = write_infoframe(&core, &ram_bank, &Unlocked, 0x80, &payload, 10, 10, || {});
+        let result = write_infoframe(
+            &core,
+            &ram_bank,
+            &Unlocked,
+            0x80,
+            &payload,
+            reads(10),
+            || {},
+        );
         assert_eq!(
             result,
             Err(HdmiError::InfoframeTooLong {
@@ -698,8 +726,7 @@ mod tests {
                     &Unlocked,
                     0x80 + id as u8,
                     &payload,
-                    10,
-                    10,
+                    reads(10),
                     || {},
                 );
                 let addrs: std::vec::Vec<usize> =
@@ -729,24 +756,29 @@ mod tests {
         // STATUS always 0: the start poll times out
         let core = StatefulBank::new(init, move |_, _, cur, _| cur);
         let ram_bank = RecordingBank::new();
-        let result = write_infoframe(&core, &ram_bank, &Unlocked, 0x80, &[1, 2, 3], 10, 3, || {});
-        assert_eq!(
-            result,
-            Err(HdmiError::TimeoutWaitingForPacketStart { iters: 3 })
+        let result = write_infoframe(
+            &core,
+            &ram_bank,
+            &Unlocked,
+            0x80,
+            &[1, 2, 3],
+            reads(3),
+            || {},
         );
+        assert_eq!(result, Err(HdmiError::TimeoutWaitingForPacketStart));
     }
 
     // ── clear_infoframe identical trace to stop_packet(poll=true) ────────────
 
     #[test]
     fn clear_infoframe_matches_stop_packet_with_poll() {
-        // clear_infoframe(type=0x82, max=10) gives the same write
-        // trace as stop_packet(type=0x82, poll=true, max=10).
+        // clear_infoframe(type=0x82) gives the same write
+        // trace as stop_packet(type=0x82, poll=true).
         let core_a = RecordingBank::new();
         let core_b = RecordingBank::new();
 
-        let _ = clear_infoframe(&core_a, &Unlocked, 0x82, 10);
-        let _ = stop_packet(&core_b, &Unlocked, 0x82, true, 10);
+        let _ = clear_infoframe(&core_a, &Unlocked, 0x82, reads(10));
+        let _ = stop_packet(&core_b, &Unlocked, 0x82, true, reads(10));
 
         assert_eq!(*core_a.writes.borrow(), *core_b.writes.borrow());
     }
@@ -754,7 +786,7 @@ mod tests {
     #[test]
     fn clear_infoframe_invalid_type_returns_err() {
         let core = RecordingBank::new();
-        let result = clear_infoframe(&core, &Unlocked, 0x7f, 10);
+        let result = clear_infoframe(&core, &Unlocked, 0x7f, reads(10));
         assert_eq!(
             result,
             Err(HdmiError::InvalidInfoframeType { type_byte: 0x7f })
@@ -816,7 +848,7 @@ mod tests {
         let sections = Cell::new(0);
         let lock = FlagLock(&inside, &sections);
         let core = bank(&inside);
-        stop_packet(&core, &lock, 0x82, true, 10).unwrap();
+        stop_packet(&core, &lock, 0x82, true, reads(10)).unwrap();
         assert_eq!(sections.get(), 1);
         for &(off, locked) in core.log.borrow().iter() {
             assert_eq!(locked, off == RAM_PACKET_CONFIG, "stop: offset {:#x}", off);
@@ -825,7 +857,7 @@ mod tests {
         sections.set(0);
         let core = bank(&inside);
         let ram = bank(&inside);
-        write_infoframe(&core, &ram, &lock, 0x82, &[1, 2, 3], 10, 10, || {}).unwrap();
+        write_infoframe(&core, &ram, &lock, 0x82, &[1, 2, 3], reads(10), || {}).unwrap();
         assert_eq!(sections.get(), 2);
         // The WARN_ONCE predicate read (vc4_hdmi.c:690) is upstream's, unlocked.
         let log = core.log.borrow();

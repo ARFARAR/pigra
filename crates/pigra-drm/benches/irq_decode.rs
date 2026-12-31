@@ -13,9 +13,6 @@ use std::hint::black_box;
 // V3D version used throughout: 71 = V3D 7.1 (Pi 5 target).
 const V3D_VER: u32 = 71;
 
-// VA width for handle_hub; 32 → shift = 0 (simplest case).
-const VA_WIDTH: u32 = 32;
-
 fn bench_core_irq_events_from_intsts(c: &mut Criterion) {
     // All IRQ bits set — exercises every branch in from_intsts.
     c.bench_function("CoreIrqEvents::from_intsts/v71_all_set", |b| {
@@ -55,7 +52,7 @@ fn bench_handle_hub_no_mmu_via_bank(c: &mut Criterion) {
                 init.insert(hub::V3D_HUB_INT_STS, hub::hub_int::TFUC);
                 StatefulBank::new(init, |_state, _off, cur, _idx| cur)
             },
-            |bank| black_box(handle_hub(&bank, V3D_VER, VA_WIDTH)),
+            |bank| black_box(handle_hub(&bank, V3D_VER)),
             criterion::BatchSize::SmallInput,
         )
     });

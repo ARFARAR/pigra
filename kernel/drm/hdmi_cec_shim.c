@@ -303,8 +303,10 @@ static int pigra_hdmi_cec_adap_log_addr(struct drm_connector *conn, u8 log_addr)
 	int ret = 0;
 	int idx;
 
+	/* No error for a released or superseded bind's adapter either: the CEC
+	 * core WARNs on one at unbind (:2820-2823). */
 	if (!cec)
-		return -ENODEV;
+		return 0;
 	if (!drm_dev_enter(conn->dev, &idx))			/* :2818-2824 */
 		return 0;
 

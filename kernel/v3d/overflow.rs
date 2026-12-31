@@ -209,11 +209,13 @@ impl OomAttach<'_> {
     pub(crate) fn attach(&mut self, render_id: u64) {
         *self.owner = render_id;
         // Upstream's second `v3d_mmu_flush_all` (`v3d_irq.c:79`), after the
-        // link and before BPOA, only when a bin took the chunk. Safe under the
-        // slot's spinlock: the flush busy-polls under its own `try_access` (an
-        // RCU read lock) and its runtime-PM get/put are the atomic-context
-        // helpers.
-        crate::drm::flush_tlb_best_effort();
+        // link and before BPOA, only when a bin took the chunk. Upstream has
+        // dropped its `queue_lock` by then and sleeps in it; this runs under
+        // the slot's spinlock with interrupts off (deviation DEV-79), so the
+        // flush spins: as long as the MMU needs, or upstream's 100 ms for each
+        // of its two waits when it never answers. Its runtime-PM get/put are
+        // the atomic-context helpers.
+        crate::drm::flush_tlb_atomic();
         program_chunk(self.core, self.v3d_virt, CHUNK_BYTES as u32);
         self.attached_to = render_id;
     }
@@ -258,6 +260,8 @@ impl WorkItem for OverflowWork {
         // (`flush_tlb_best_effort`; upstream `v3d_mmu_flush_all`,
         // v3d_mmu.c:70-82, is called unlocked from every BO create and free).
         let Some(chunk) = new_chunk(bound) else {
+            // `v3d_irq.c:52-55`.
+            dev_err!(bound, "[drm] *ERROR* Couldn't allocate binner overflow mem\n");
             return;
         };
         let pt_cpu = crate::driver::V3D_PT_CPU_PTR.load(Ordering::Acquire);
@@ -407,14 +411,14 @@ fn free_chunk(pt_cpu: *mut u32, chunk: Chunk) {
 /// A new chunk, owned by nobody and not yet in the registry: 256 KiB of DMA
 /// memory, an IOVA range, its PTEs and a TLB flush (`v3d_bo_create`,
 /// `v3d_irq.c:46`, whose PTE insert ends with `v3d_mmu_flush_all`,
-/// `v3d_mmu.c:148`). Takes no lock of the pool (see the OOM work). `None`
-/// (reported) when any step fails; nothing is left half-installed.
+/// `v3d_mmu.c:148`). Takes no lock of the pool (see the OOM work). `None` when
+/// any step fails (the caller prints upstream's one line, `verbose` names the
+/// step); nothing is left half-installed.
 fn new_chunk(bound: &Device<Bound>) -> Option<Chunk> {
     let alloc = match Coherent::<u8>::zeroed_slice(bound, CHUNK_BYTES, GFP_KERNEL) {
         Ok(a) => a,
         Err(_) => {
-            // `v3d_irq.c:50-52`: "Couldn't allocate binner overflow mem".
-            dev_err!(bound, "pigra-v3d: overflow work — alloc_coherent failed\n");
+            dev_verbose!(bound, "pigra-v3d: overflow work — alloc_coherent failed\n");
             return None;
         }
     };
@@ -422,7 +426,7 @@ fn new_chunk(bound: &Device<Bound>) -> Option<Chunk> {
     let iova_page_start = match crate::driver::V3D_IOVA_ALLOC.alloc(num_pages) {
         Ok(v) => v,
         Err(_) => {
-            dev_err!(bound, "pigra-v3d: overflow work — V3D_IOVA_ALLOC exhausted\n");
+            dev_verbose!(bound, "pigra-v3d: overflow work — V3D_IOVA_ALLOC exhausted\n");
             return None;
         }
     };
@@ -433,7 +437,7 @@ fn new_chunk(bound: &Device<Bound>) -> Option<Chunk> {
     // to this chunk alone by the IOVA allocator.
     let Some(pt) = (unsafe { crate::driver::pt_view(pt_cpu) }) else {
         crate::driver::iova_free_checked(iova_page_start, num_pages);
-        dev_err!(bound, "pigra-v3d: overflow work — PT not initialised\n");
+        dev_verbose!(bound, "pigra-v3d: overflow work — PT not initialised\n");
         return None;
     };
     let seg = crate::v3d_mmu::insert::SgSegment {
@@ -442,7 +446,7 @@ fn new_chunk(bound: &Device<Bound>) -> Option<Chunk> {
     };
     if crate::driver::insert_ptes_checked(pt, iova_page_start, num_pages, [seg], true).is_err() {
         crate::driver::iova_free_checked(iova_page_start, num_pages);
-        dev_err!(bound, "pigra-v3d: overflow work — insert_ptes failed\n");
+        dev_verbose!(bound, "pigra-v3d: overflow work — insert_ptes failed\n");
         return None;
     }
     // The first of upstream's two flushes per OOM: the tail of

@@ -192,8 +192,8 @@ impl core::fmt::Display for MmuViolation {
 pub struct HubIrqEvents {
     /// TFU (texture formatting unit) job done.
     pub tfu_done: bool,
-    /// Decoded MMU violation, if one was signalled.
-    pub mmu: Option<MmuViolation>,
+    /// MMU violation bits; if any is set, [`read_mmu_violation`] has the rest.
+    pub mmu: MmuViolationKind,
     /// GMP violation. V3D >= 71 only; on V3D < 71 the bit lives on the CORE IRQ instead.
     pub gmp_violation_v7: bool,
 }
@@ -296,49 +296,53 @@ pub fn handle_core<C: MmioBank>(core_bank: &C, ver: u32) -> CoreIrqEvents {
     CoreIrqEvents::from_intsts(intsts, ver)
 }
 
-/// Reads `V3D_HUB_INT_STS`, acks via `V3D_HUB_INT_CLR`, and decodes the
-/// result. If the asserted bits include any MMU violation, also reads
-/// `V3D_MMU_VIO_ID` and `V3D_MMU_VIO_ADDR`, acks MMU_CTL by writing it back to
-/// itself (sticky bits), and looks up the AXI client name. `va_width` is the
-/// `V3D_MMU_VA_WIDTH`-derived width from probe; the faulting VA is
-/// `(VIO_ADDR << (va_width - 32))`.
-pub fn handle_hub<H: MmioBank>(hub_bank: &H, ver: u32, va_width: u32) -> HubIrqEvents {
+/// Reads `V3D_HUB_INT_STS`, acks via `V3D_HUB_INT_CLR` (v3d_irq.c:164-167), and
+/// decodes the result. The registers of an MMU violation are the caller's next
+/// step ([`read_mmu_violation`]), after the TFU fence, as in `v3d_hub_irq`.
+pub fn handle_hub<H: MmioBank>(hub_bank: &H, ver: u32) -> HubIrqEvents {
     let intsts = hub_bank.read32(hub::V3D_HUB_INT_STS);
     hub_bank.write32(hub::V3D_HUB_INT_CLR, intsts);
 
-    let mmu_kind = MmuViolationKind::from_intsts(intsts);
-    let mmu = if mmu_kind.any() {
-        let axi_id_raw = hub_bank.read32(mmu::V3D_MMU_VIO_ID);
-        let vio_addr_raw = hub_bank.read32(mmu::V3D_MMU_VIO_ADDR);
-        let vio_addr = (vio_addr_raw as u64) << (va_width - 32);
-        let mmu_ctl = hub_bank.read32(mmu::V3D_MMU_CTL);
-        hub_bank.write32(mmu::V3D_MMU_CTL, mmu_ctl);
-        // C masks the ID in place before BOTH the table lookup and the
-        // drm_dbg print (v3d_irq.c:211 `axi_id &= 0x7F` for >= 71, :222
-        // `&= 0xFF` for 41..71, :232) — store the masked value so wrapper
-        // diagnostics byte-match the upstream log line.
-        let (axi_id, client) = if ver >= crate::pigra_regs::V3D_GEN_71 {
-            let id = axi_id_raw & AXI_ID_MASK_V71;
-            (id, v3d71_axi_client(id))
-        } else {
-            let id = axi_id_raw & AXI_ID_MASK_V4X;
-            (id, v3d4x_axi_client(id))
-        };
-        Some(MmuViolation {
-            kind: mmu_kind,
-            axi_id,
-            vio_addr,
-            client,
-        })
-    } else {
-        None
-    };
-
     HubIrqEvents {
         tfu_done: intsts & hub::hub_int::TFUC != 0,
-        mmu,
+        mmu: MmuViolationKind::from_intsts(intsts),
         gmp_violation_v7: ver >= crate::pigra_regs::V3D_GEN_71
             && intsts & hub::hub_int::V7_GMPV != 0,
+    }
+}
+
+/// The MMU arm of `v3d_hub_irq` (v3d_irq.c:174-230), for a [`handle_hub`] whose
+/// `mmu` has a bit set: reads `V3D_MMU_VIO_ID` and `V3D_MMU_VIO_ADDR`, acks
+/// MMU_CTL by writing it back to itself (sticky bits, :207), and looks up the
+/// AXI client name. `va_width` is the `V3D_MMU_VA_WIDTH`-derived width from
+/// probe; the faulting VA is `(VIO_ADDR << (va_width - 32))`.
+pub fn read_mmu_violation<H: MmioBank>(
+    hub_bank: &H,
+    ver: u32,
+    va_width: u32,
+    kind: MmuViolationKind,
+) -> MmuViolation {
+    let axi_id_raw = hub_bank.read32(mmu::V3D_MMU_VIO_ID);
+    let vio_addr_raw = hub_bank.read32(mmu::V3D_MMU_VIO_ADDR);
+    let vio_addr = (vio_addr_raw as u64) << (va_width - 32);
+    let mmu_ctl = hub_bank.read32(mmu::V3D_MMU_CTL);
+    hub_bank.write32(mmu::V3D_MMU_CTL, mmu_ctl);
+    // C masks the ID in place before BOTH the table lookup and the
+    // drm_dbg print (v3d_irq.c:211 `axi_id &= 0x7F` for >= 71, :222
+    // `&= 0xFF` for 41..71, :232) — store the masked value so wrapper
+    // diagnostics byte-match the upstream log line.
+    let (axi_id, client) = if ver >= crate::pigra_regs::V3D_GEN_71 {
+        let id = axi_id_raw & AXI_ID_MASK_V71;
+        (id, v3d71_axi_client(id))
+    } else {
+        let id = axi_id_raw & AXI_ID_MASK_V4X;
+        (id, v3d4x_axi_client(id))
+    };
+    MmuViolation {
+        kind,
+        axi_id,
+        vio_addr,
+        client,
     }
 }
 
@@ -593,6 +597,27 @@ mod tests {
         assert_eq!(events, CoreIrqEvents::from_intsts(intsts_val, 71));
     }
 
+    /// Upstream signals the TFU fence before it touches the MMU registers
+    /// (v3d_irq.c:169-172, then :174-207): the status read must not take them.
+    #[test]
+    fn handle_hub_leaves_the_mmu_registers_to_the_caller() {
+        use pigra_test_bank::StatefulBank;
+        use std::collections::HashMap;
+
+        let intsts = hub::hub_int::TFUC | hub::hub_int::MMU_PTI;
+        let bank = StatefulBank::new(
+            HashMap::from([(hub::V3D_HUB_INT_STS, intsts)]),
+            |_state, offset, cur, _idx| {
+                assert_eq!(offset, hub::V3D_HUB_INT_STS, "only the status is read");
+                cur
+            },
+        );
+        let events = handle_hub(&bank, 71);
+        assert!(events.tfu_done);
+        assert!(events.mmu.pt_invalid);
+        assert_eq!(*bank.writes.borrow(), [(hub::V3D_HUB_INT_CLR, intsts)]);
+    }
+
     #[test]
     fn handle_hub_no_mmu() {
         extern crate std;
@@ -604,12 +629,12 @@ mod tests {
         init.insert(hub::V3D_HUB_INT_STS, hub::hub_int::TFUC);
         let bank = StatefulBank::new(init, |_state, _off, cur, _idx| cur);
 
-        let events = handle_hub(&bank, 71, 32);
+        let events = handle_hub(&bank, 71);
         let writes = bank.writes.borrow();
         assert_eq!(writes.len(), 1, "only HUB_INT_CLR write, no MMU writes");
         assert_eq!(writes[0], (hub::V3D_HUB_INT_CLR, hub::hub_int::TFUC));
         assert!(events.tfu_done);
-        assert!(events.mmu.is_none());
+        assert!(!events.mmu.any());
         assert!(!events.gmp_violation_v7);
     }
 
@@ -629,14 +654,15 @@ mod tests {
         let bank = StatefulBank::new(init, |_state, _off, cur, _idx| cur);
 
         // va_width = 32: shift is (32 - 32) = 0, so vio_addr = 0x1234.
-        let events = handle_hub(&bank, 71, 32);
+        let events = handle_hub(&bank, 71);
+        assert!(events.mmu.any());
+        let vio = read_mmu_violation(&bank, 71, 32, events.mmu);
 
         let writes = bank.writes.borrow();
         assert_eq!(writes.len(), 2, "HUB_INT_CLR + MMU_CTL ack");
         assert_eq!(writes[0], (hub::V3D_HUB_INT_CLR, hub::hub_int::MMU_PTI));
         assert_eq!(writes[1], (mmu::V3D_MMU_CTL, mmu_ctl_val));
 
-        let vio = events.mmu.expect("mmu violation must be decoded");
         assert!(vio.kind.pt_invalid);
         assert!(!vio.kind.write_violation);
         assert!(!vio.kind.cap_exceeded);
@@ -708,7 +734,7 @@ mod tests {
         let bank = StatefulBank::new(init, |_state, _off, cur, _idx| cur);
 
         // va_width = 36: VIO_ADDR << 4.
-        let vio = handle_hub(&bank, 71, 36).mmu.expect("violation decoded");
+        let vio = read_mmu_violation(&bank, 71, 36, handle_hub(&bank, 71).mmu);
         assert_eq!(
             format!("{vio}"),
             "MMU error from client PTB (0x38) at 0x12345670, pte invalid"

@@ -18,7 +18,7 @@ pub struct RefAddrs {
 
 /// Per-frame state programmed at Phase 2 start. Mirrors the subset of
 /// `struct hevc_d_dec_env` that `phase2_claimed` reads.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Phase2Frame {
     /// `de->pu_base_vc`: PU-read DMA base.
     pub pu_base: u64,

@@ -17,20 +17,19 @@ pub enum ProbeError {
     },
 }
 
-/// MMU operation errors. The polling loops use a finite `max_iters` budget
-/// instead of the kernel `wait_for` macro; an exhausted budget surfaces here.
+/// MMU operation errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmuError {
-    /// MMUC `FLUSHING` bit did not clear within the allowed iterations.
+    /// MMUC `FLUSHING` bit did not clear in time.
     FlushTimeout,
-    /// MMU_CTL `TLB_CLEARING` bit did not clear within the allowed iterations.
+    /// MMU_CTL `TLB_CLEARING` bit did not clear in time.
     TlbClearTimeout,
 }
 
 /// SMS reset polling error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmsError {
-    /// REE_CS state remained in `ISOLATING_FOR_RESET` / `RESETTING` past `max_iters`.
+    /// REE_CS state remained in `ISOLATING_FOR_RESET` / `RESETTING` past the wait's time.
     ResetStuckInTransient,
 }
 
@@ -40,19 +39,18 @@ pub enum SmsError {
 /// which returns `-ETIMEDOUT` on poll failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TeeError {
-    /// TEE_CS state did not reach `IDLE` within `max_iters` after writing
+    /// TEE_CS state did not reach `IDLE` in time after writing
     /// `V3D_SMS_CLEAR_POWER_OFF`. Indicates SMS is stuck in a post-power-cycle
     /// transient and `sms::reset` cannot proceed.
     StuckInTransient,
 }
 
-/// Cache-maintenance polling errors. Polling loops use a finite `max_iters`
-/// budget instead of the kernel `wait_for` macro.
+/// Cache-maintenance polling errors: which wait of a clean gave up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheError {
-    /// L2TCACTL `TMUWCF` did not clear within `max_iters`.
+    /// L2TCACTL `TMUWCF` did not clear in time.
     TmuWcfTimeout,
-    /// L2TCACTL `L2TFLS` did not clear within `max_iters` after a clean.
+    /// L2TCACTL `L2TFLS` did not clear in time after a clean.
     L2tCleanTimeout,
     /// Both of the above in one clean: the second wait runs after a failed
     /// first one (7.4 v3d_gem.c:233-245).
@@ -71,7 +69,7 @@ pub enum CacheError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GmpError {
     /// `V3D_GMP_STATUS` never drained (`RD_COUNT | WR_COUNT | CFG_BUSY`
-    /// stayed non-zero) within `max_iters` after `STOP_REQ`.
+    /// stayed non-zero) in time after `STOP_REQ`.
     IdleTimeout,
 }
 

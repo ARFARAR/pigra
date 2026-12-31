@@ -8,6 +8,15 @@
 /// CSD status register (read-only). Mirrors `V3D_CSD_STATUS` v3d_regs.h:407.
 pub const V3D_CSD_STATUS: usize = 0x00900;
 
+/// CSD extended status register (read-only), V3D 7.x only. Mirrors `V3D_V7_CSD_EXT_STATUS` of
+/// mainline commit d0734ce1015e (v3d_regs.h, after `V3D_CSD_STATUS`), which 7.4 does not have.
+pub const V3D_V7_CSD_EXT_STATUS: usize = 0x00904;
+/// Number of allocated supergroup IDs (bits 9:3): an ID is released when its supergroup completes.
+/// Mirrors `V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS_MASK = V3D_MASK(9, 3)`, the same commit.
+pub const V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS_MASK: u32 = 0x0000_03f8;
+/// Shift of the same field. Mirrors `V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS_SHIFT`.
+pub const V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS_SHIFT: u32 = 3;
+
 /// CSD queued-job CFG0: workgroup-X count and X offset, V3D 7.1 layout. Mirrors
 /// `V3D_CSD_QUEUED_CFG0(71) = 0x00930`, v3d_regs.h:415. Writing CFG0 starts the dispatch, so it is
 /// written last.

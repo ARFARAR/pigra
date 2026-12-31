@@ -9,8 +9,8 @@
 //! check allocates the whole display list (`vc4_hvs_atomic_check`,
 //! vc4_hvs.c:1639-1690) and the CRTC state's destruction retires it behind a
 //! FRCNT stamp (vc4_hvs.c:1156-1194). This file does the same over three
-//! `range_alloc::RangeAllocator` pools (drm_mm `DRM_MM_INSERT_BEST` placement,
-//! ida handles, refcounts):
+//! `range_alloc::RangeCore` pools (drm_mm `DRM_MM_INSERT_BEST` placement, ida
+//! handles, refcounts), the dlist one inside `dlist_pool::DlistPool`:
 //!
 //! | FFI (modeset_shim.c caller)       | upstream                                   |
 //! |-----------------------------------|--------------------------------------------|
@@ -19,34 +19,48 @@
 //! | `pigra_drm_hw_put` (destroy, off) | `vc4_plane_destroy_state` vc4_plane.c:425-445, :2457-2466 |
 //! | `pigra_drm_crtc_dlist_alloc`      | `vc4_hvs_alloc_dlist_entry` vc4_hvs.c:1090-1142 |
 //! | `pigra_drm_dlist_retire`          | `vc4_hvs_mark_dlist_entry_stale` vc4_hvs.c:1156-1194 |
+//! | `schedule_dlist_sweep` (EOF IRQ)  | `vc4_hvs_schedule_dlist_sweep` vc4_hvs.c:1196-1210 |
+//! | `pigra_drm_dlist_sweep` (work)    | `vc4_hvs_dlist_free_work` vc4_hvs.c:1264-1286 |
 //!
-//! # IRQ safety
+//! # The lock
 //!
-//! `SpinCell` is a bare `AtomicBool` guard that does not mask interrupts, so no
-//! allocator may ever be touched from IRQ context. Every access is in this file,
-//! `plane_update.rs`, `hvs_debug.rs` or `driver.rs`, and each caller is process
-//! context: plane and CRTC `.atomic_check`, plane and CRTC state duplicate and
-//! destroy (atomic ioctl, commit worker, `drm_mode_config_reset`, state free),
-//! the CRTC `.atomic_flush` in the commit tail, the async plane hooks (atomic
-//! ioctl), debugfs reads and `PinnedDrop`. Upstream needs `spin_lock_irqsave`
-//! only because its stale-dlist worker is queued from the EOF IRQ
-//! (vc4_hvs.c:1196-1210); here the stale sweep runs inside
-//! `pigra_drm_crtc_dlist_alloc`, so the IRQ handlers (`pigra_drm_hvs_eof_irq_ch`,
-//! the PV vblank and flip-done gate) read `LIVE_*` atomics only and never take
-//! these guards (deviation DEV-95).
+//! One spinlock with interrupts off guards the three pools, upstream's
+//! `hvs->mm_lock` (vc4_drv.h:392): the end-of-frame hard interrupt takes it to
+//! look for stale lists, every other user is process context. It is a leaf:
+//! nothing under it takes another lock of this driver, sleeps, allocates or
+//! prints on a path that can run.
+//!
+//! # Old display lists
+//!
+//! - Marked: the CRTC state's destruction retires its list. Never programmed: freed
+//!   at once. Programmed: stale, stamped one frame past the channel's FRCNT.
+//! - Swept: every end-of-frame interrupt queues the sweep work while there is a
+//!   stale list. The work frees each stale list whose channel is off or whose frame
+//!   has come. FRCNT has 6 bits and the compare is right for 32 frames only, so the
+//!   sweep must follow the frames and not the next allocation.
+//! - A channel that goes off: its list waits, as upstream, for the next sweep, which
+//!   any channel's end-of-frame interrupt starts, or for the forced free.
+//! - No room: the allocation reports it, frees every stale list and tries again
+//!   (vc4_hvs.c:1116-1137).
+//! - Unbind and probe unwind: [`set_hw_live`]`(false)`, after the hardware gate is
+//!   closed and before the clocks go off, frees the stale lists and cancels the work;
+//!   a list retired later is freed at once. The next bind starts with no stale list
+//!   and a new end-of-frame line, armed at its first vblank enable.
 
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::mirror::pigra_hvs::dlist::UpmAssign;
-use crate::mirror::pigra_hvs::dlist_ram::{
-    DLIST_POOL, DLIST_POOL_HOLES, DlistEntry, Region, Retired, StaleDlistEntry,
-};
+use crate::mirror::pigra_hvs::dlist_pool::{DlistPool, DlistSlot, Freed};
+use crate::mirror::pigra_hvs::dlist_ram::Region;
 use crate::mirror::pigra_hvs::range_alloc::{
-    Alloc, Handle, RangeAllocator, RangeCore, RangeError, Span, SpinCell, hole_capacity_ok,
+    Alloc, Handle, RangeCore, RangeError, Span, hole_capacity_ok,
 };
 use crate::mirror::pigra_hvs::scaling::{LBM_POOL_TOTAL_UNITS, lbm_alloc_units, upm_size};
 use crate::mirror::pigra_hvs::upm::{MAX_UPM_HANDLES, UPM_BUFF_LINES_LOG2, UPM_POOL_WORDS};
-use crate::mirror::pigra_hvs::{DlistError, PlaneDlistState, PlaneHwInputs, compute_plane_dlist};
+use crate::mirror::pigra_hvs::{
+    DlistError, PlaneDlistState, PlaneHwInputs, Stepping, compute_plane_dlist,
+};
 use crate::pigra_regs::hvs::{HVS_NUM_CHANNELS, HVS_UBM_WORD_SIZE};
 use crate::plane_update::{
     CheckReject, DLIST_BUF_WORDS, DRM_UT_DRIVER, DescInvalid, NUM_CHANNELS, PLANE_CHECK_REJECTS,
@@ -84,6 +98,40 @@ const _: () = assert!(core::mem::size_of::<PigraHwHandles>() == PIGRA_HW_HANDLES
 // Pools.
 // ---------------------------------------------------------------------------
 
+unsafe extern "C" {
+    /// modeset_shim.h: the lock of the pools, interrupts off.
+    fn pigra_drm_hvs_mm_lock_irqsave() -> core::ffi::c_ulong;
+    fn pigra_drm_hvs_mm_unlock_irqrestore(flags: core::ffi::c_ulong);
+    /// modeset_shim.h: queue [`pigra_drm_dlist_sweep`]; any context.
+    fn pigra_drm_dlist_sweep_queue();
+    /// modeset_shim.h: cancel it and wait for a run in progress; may sleep.
+    fn pigra_drm_dlist_sweep_cancel();
+}
+
+/// A pool under the one pool lock. The closure of [`Self::with`] must not sleep and
+/// must not touch another pool.
+struct MmLocked<T>(UnsafeCell<T>);
+
+// SAFETY: every access to the value goes through `with`, which holds the lock.
+unsafe impl<T: Send> Sync for MmLocked<T> {}
+
+impl<T> MmLocked<T> {
+    const fn new(v: T) -> Self {
+        Self(UnsafeCell::new(v))
+    }
+
+    /// Run `f` on the pool with the lock held.
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        // SAFETY: a static spinlock, released below on this CPU with these flags.
+        let flags = unsafe { pigra_drm_hvs_mm_lock_irqsave() };
+        // SAFETY: the lock is held, so this is the only reference to the value.
+        let r = f(unsafe { &mut *self.0.get() });
+        // SAFETY: pairs the lock above.
+        unsafe { pigra_drm_hvs_mm_unlock_irqrestore(flags) };
+        r
+    }
+}
+
 /// UPM handles: `ida_alloc_range(…, 1, VC4_NUM_UPM_HANDLES = 32)`
 /// (vc4_drv.h:328, vc4_plane.c:1221-1223).
 const UPM_HANDLES: usize = MAX_UPM_HANDLES as usize;
@@ -99,8 +147,8 @@ const UPM_SEED: [Span; 1] = [Span {
 const UPM_HOLES: usize = UPM_HANDLES + UPM_SEED.len();
 const _: () = assert!(hole_capacity_ok(UPM_HANDLES, UPM_HOLES, UPM_SEED.len()));
 /// The UPM pool (`hvs->upm_mm` + `upm_handles` + `upm_refcounts`).
-static UPM_ALLOC: RangeAllocator<UPM_HANDLES, UPM_HOLES> =
-    SpinCell::new(RangeCore::new(&UPM_SEED));
+static UPM_ALLOC: MmLocked<RangeCore<UPM_HANDLES, UPM_HOLES>> =
+    MmLocked::new(RangeCore::new(&UPM_SEED));
 
 /// LBM handles: `VC4_NUM_LBM_HANDLES` (vc4_drv.h:315), ida 1..=64
 /// (vc4_plane.c:1132-1134).
@@ -114,59 +162,26 @@ const LBM_SEED: [Span; 1] = [Span {
 const LBM_HOLES: usize = LBM_HANDLES + LBM_SEED.len();
 const _: () = assert!(hole_capacity_ok(LBM_HANDLES, LBM_HOLES, LBM_SEED.len()));
 /// The LBM pool (`hvs->lbm_mm` + `lbm_handles` + `lbm_refcounts`).
-static LBM_ALLOC: RangeAllocator<LBM_HANDLES, LBM_HOLES> =
-    SpinCell::new(RangeCore::new(&LBM_SEED));
+static LBM_ALLOC: MmLocked<RangeCore<LBM_HANDLES, LBM_HOLES>> =
+    MmLocked::new(RangeCore::new(&LBM_SEED));
 
-/// Live and stale dlist allocations at once: per channel the installed list, one
-/// checked but not yet committed list, and the stale lists waiting for their
-/// FRCNT stamp. Upstream allocates nodes without a count limit; running out here
-/// takes the same exit as a full `dlist_mm` (free the stale entries by force,
-/// retry, vc4_hvs.c:1116-1134). Deviation DEV-97.
-pub(crate) const DLIST_HANDLES: usize = 16;
-/// `DLIST_POOL` as `Span`s: the dlist RAM left over by the fixed regions
-/// (`dlist_ram.rs`), address-ordered and non-adjacent.
-const DLIST_SEED: [Span; DLIST_POOL_HOLES] = {
-    let mut s = [Span { start: 0, len: 0 }; DLIST_POOL_HOLES];
-    let mut i = 0;
-    while i < DLIST_POOL_HOLES {
-        s[i] = Span {
-            start: DLIST_POOL[i].start,
-            len: DLIST_POOL[i].len,
-        };
-        i += 1;
-    }
-    s
-};
-const DLIST_HOLES: usize = DLIST_HANDLES + DLIST_SEED.len();
-const _: () = assert!(hole_capacity_ok(DLIST_HANDLES, DLIST_HOLES, DLIST_SEED.len()));
+/// Display lists held at once by both channels, live and stale: a limit upstream
+/// does not have (deviation DEV-97).
+pub(crate) use crate::mirror::pigra_hvs::dlist_pool::DLIST_HANDLES;
 
-/// What a dlist handle currently is (upstream: a `vc4_hvs_dlist_allocation`
-/// owned by a CRTC state, or on `hvs->stale_dlist_entries`).
-#[derive(Clone, Copy)]
-enum DlistSlot {
-    Free,
-    Live(DlistEntry),
-    Stale(StaleDlistEntry),
-}
-
-/// The dlist pool (`hvs->dlist_mm` + `stale_dlist_entries`) under one guard,
-/// so a slot's state and its range can never disagree.
-struct DlistPool {
-    core: RangeCore<DLIST_HANDLES, DLIST_HOLES>,
-    /// Indexed by `handle - 1`.
-    slots: [DlistSlot; DLIST_HANDLES],
-    /// The HVS may be read (FRCNT and ENB for the sweep and the retire stamp).
-    /// Set by probe once `HVS_BANK_BASE` is published, cleared by `PinnedDrop`
-    /// right after `pigra_drm_hw_kill` and by the probe unwind, both under this
-    /// guard: a reader holding it either finishes its reads before teardown
-    /// proceeds or sees `false` and does bookkeeping only (the state destroys of
+/// The dlist pool and whether the HVS behind it may be read.
+struct DlistState {
+    pool: DlistPool,
+    /// The HVS may be read (FRCNT and ENB). Set by probe once `HVS_BANK_BASE` is
+    /// published, cleared by [`set_hw_live`]`(false)`, both under the pool lock: a
+    /// reader holding it either finishes its reads before the teardown proceeds or
+    /// sees `false` and does bookkeeping only (the state destroys of
     /// `drm_mode_config_cleanup`, which run after the unbind).
     hw_live: bool,
 }
 
-static DLIST_ALLOC: SpinCell<DlistPool> = SpinCell::new(DlistPool {
-    core: RangeCore::new(&DLIST_SEED),
-    slots: [DlistSlot::Free; DLIST_HANDLES],
+static DLIST_ALLOC: MmLocked<DlistState> = MmLocked::new(DlistState {
+    pool: DlistPool::new(),
     hw_live: false,
 });
 
@@ -176,9 +191,8 @@ static DLIST_ALLOC: SpinCell<DlistPool> = SpinCell::new(DlistPool {
 
 /// Stale dlists freed by force because the pool or its handle table was full:
 /// the escape of `vc4_hvs_alloc_dlist_entry` (vc4_hvs.c:1116-1137), which may hand
-/// out a range the HVS still reads. Expected 0; rises under a commit burst that
-/// outruns the frame counter (many non-blocking legacy cursor commits within one
-/// frame). Printed by `hvs_dump`.
+/// out a range the HVS still reads. Expected 0; rises only under a commit burst
+/// within one frame (many non-blocking legacy cursor commits). Printed by `hvs_dump`.
 pub(crate) static DLIST_FORCED_REUSE_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Handles named by a plane or CRTC state that their pool does not hold (get, put
@@ -233,7 +247,7 @@ fn enospc() -> core::ffi::c_int {
 /// allocation fails after the drop: a field left at the dropped handle would be
 /// put a second time by the state's destroy. `Err` carries the refusal.
 fn keep_or_replace<const H: usize, const HO: usize>(
-    pool: &RangeAllocator<H, HO>,
+    pool: &MmLocked<RangeCore<H, HO>>,
     field: &mut u16,
     size: u32,
 ) -> Result<u16, RangeError> {
@@ -244,6 +258,7 @@ fn keep_or_replace<const H: usize, const HO: usize>(
             Ok(*field)
         }
         Err((e, kept)) => {
+            // Upstream leaves the dropped handle here (vc4_plane.c:1127; deviation DEV-144).
             *field = kept.map_or(0, Handle::into_raw);
             Err(e)
         }
@@ -419,7 +434,7 @@ pub unsafe extern "C" fn pigra_drm_plane_alloc(
 
 /// One more reference on `raw` (`refcount_inc`, vc4_plane.c:361-366). The
 /// source state keeps its own reference; the new one is the duplicate's.
-fn get_ref<const H: usize, const HO: usize>(pool: &RangeAllocator<H, HO>, name: &str, raw: u16) {
+fn get_ref<const H: usize, const HO: usize>(pool: &MmLocked<RangeCore<H, HO>>, name: &str, raw: u16) {
     let res = pool.with(|c| {
         let src = Handle::from_raw(raw).ok_or(RangeError::InvalidHandle)?;
         let dup = c.get(&src);
@@ -434,7 +449,7 @@ fn get_ref<const H: usize, const HO: usize>(pool: &RangeAllocator<H, HO>, name: 
 
 /// Drop the reference on `raw`, releasing the range at zero
 /// (`refcount_dec_and_test`, `vc4_plane_release_*_ida`, vc4_plane.c:387-415).
-fn put_ref<const H: usize, const HO: usize>(pool: &RangeAllocator<H, HO>, name: &str, raw: u16) {
+fn put_ref<const H: usize, const HO: usize>(pool: &MmLocked<RangeCore<H, HO>>, name: &str, raw: u16) {
     let res = pool.with(|c| match Handle::from_raw(raw) {
         Some(h) => c.put(h).map_err(|(e, still_owned)| {
             // Refused with nothing changed. The state is going away, so the
@@ -476,7 +491,8 @@ pub unsafe extern "C" fn pigra_drm_hw_get(hw: *const PigraHwHandles) {
 /// `vc4_plane_free_lbm` / `vc6_plane_free_upm` from the check's disable path,
 /// :2457-2467). A range is released when its last state goes away; the commit
 /// machinery destroys old states only after flip-done, which here means that LACT
-/// shows the new list.
+/// shows the new list. A legacy cursor commit does not wait for it
+/// (drm_atomic_helper.c:2560-2564), as with vc4.
 ///
 /// # Safety
 ///
@@ -547,177 +563,94 @@ pub(crate) fn apply_lbm(
 // CRTC side: the display list.
 // ---------------------------------------------------------------------------
 
-/// Sample every HVS channel's FRCNT and ENB, the `frcnt[]` / `active[]` of the
-/// stale sweep (vc4_hvs.c:1273-1277). `None` without a live HVS. Called only with
-/// the `DLIST_ALLOC` guard held and `hw_live` set.
-fn sample_channels() -> Option<([u8; HVS_NUM_CHANNELS], [bool; HVS_NUM_CHANNELS])> {
+/// The HVS bank and stepping; `None` before probe publishes them and after the
+/// unbind. The callers hold the pool lock with `hw_live` set.
+fn hvs() -> Option<(crate::mmio_adapter::RawPtrBank, Stepping)> {
     let base = crate::driver::HVS_BANK_BASE.load(Ordering::Acquire);
     if base.is_null() {
         return None;
     }
-    let stepping = load_stepping().ok()?;
     let bank = crate::mmio_adapter::RawPtrBank::new(base, crate::banks::HVS_IOMEM_SIZE);
-    let mut frcnt = [0u8; HVS_NUM_CHANNELS];
-    let mut active = [false; HVS_NUM_CHANNELS];
-    for (ch, (f, a)) in frcnt.iter_mut().zip(active.iter_mut()).enumerate() {
-        *f = crate::plane_update::read_frcnt(&bank, stepping, ch);
-        *a = crate::mirror::pigra_hvs::channel::channel_active(&bank, stepping, ch);
-    }
-    Some((frcnt, active))
+    Some((bank, load_stepping().ok()?))
 }
 
-impl DlistPool {
-    /// `sample_channels` while the HVS may be read; `None` after teardown.
-    fn sample(&self) -> Option<([u8; HVS_NUM_CHANNELS], [bool; HVS_NUM_CHANNELS])> {
-        if self.hw_live { sample_channels() } else { None }
+/// Report the stale lists `freed` could not give back.
+fn check_freed(freed: Freed) -> u32 {
+    if freed.refused != 0 {
+        hw_ref_rejected("dlist", "free", freed.refused, RangeError::InvalidHandle);
     }
+    freed.freed
+}
 
-    fn slot_index(raw: u32) -> Option<usize> {
-        let i = usize::try_from(raw).ok()?.checked_sub(1)?;
-        if i < DLIST_HANDLES { Some(i) } else { None }
-    }
+/// The end-of-frame interrupt's second half, `vc4_hvs_schedule_dlist_sweep`
+/// (vc4_hvs.c:1196-1210): queue the sweep if a list is stale. Queued with the lock
+/// held, so that no sweep is queued once [`set_hw_live`]`(false)` has returned. The
+/// line stays on when no list is stale (deviation DEV-16). Hard-IRQ safe.
+pub(crate) fn schedule_dlist_sweep() {
+    DLIST_ALLOC.with(|s| {
+        if s.hw_live && s.pool.stale_pending() {
+            // SAFETY: void FFI, any context.
+            unsafe { pigra_drm_dlist_sweep_queue() };
+        }
+    });
+}
 
-    /// Return slot `i`'s range to the pool (`vc4_hvs_free_dlist_entry_locked`,
-    /// vc4_hvs.c:1144-1154). On a refusal the slot is left as it was.
-    fn release(&mut self, i: usize) {
-        let Ok(raw) = u16::try_from(i + 1) else {
-            return;
-        };
-        let res = match Handle::from_raw(raw) {
-            Some(h) => self.core.put(h).map_err(|(e, still_owned)| {
-                let _kept_in_slot: u16 = still_owned.into_raw();
-                e
-            }),
-            None => Err(RangeError::InvalidHandle),
-        };
-        match res {
-            Ok(()) => self.slots[i] = DlistSlot::Free,
-            Err(e) => hw_ref_rejected("dlist", "free", u32::from(raw), e),
+/// The body of the sweep work, `vc4_hvs_dlist_free_work` (vc4_hvs.c:1264-1286):
+/// read every channel's FRCNT and ENB (:1273-1277) and free the stale lists whose
+/// channel is off or whose frame has come, all under the lock as upstream. Nothing
+/// once the HVS is gone.
+///
+/// # Safety
+///
+/// Not an `unsafe fn`: no argument. Called by the work item in modeset_shim.c, which
+/// [`set_hw_live`]`(false)` cancels before `HVS_BANK_BASE` goes.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn pigra_drm_dlist_sweep() {
+    let freed = DLIST_ALLOC.with(|s| {
+        let (bank, stepping) = if s.hw_live { hvs()? } else { return None };
+        let mut frcnt = [0u8; HVS_NUM_CHANNELS];
+        let mut active = [false; HVS_NUM_CHANNELS];
+        for (ch, (f, a)) in frcnt.iter_mut().zip(active.iter_mut()).enumerate() {
+            *f = crate::plane_update::read_frcnt(&bank, stepping, ch);
+            *a = crate::mirror::pigra_hvs::channel::channel_active(&bank, stepping, ch);
         }
-    }
+        Some(s.pool.sweep(&frcnt, &active))
+    });
+    check_freed(freed.unwrap_or_default());
+}
 
-    /// The stale sweep (`vc4_hvs_dlist_free_work`, vc4_hvs.c:1264-1286): free
-    /// every stale entry whose channel is off or whose stamp has passed.
-    fn sweep(&mut self, frcnt: &[u8; HVS_NUM_CHANNELS], active: &[bool; HVS_NUM_CHANNELS]) {
-        for i in 0..DLIST_HANDLES {
-            if let DlistSlot::Stale(s) = self.slots[i] {
-                if s.releasable(frcnt, active) == Ok(true) {
-                    self.release(i);
-                }
-            }
+/// `vc4_hvs_alloc_dlist_entry` (vc4_hvs.c:1090-1142): insert, and if there is no
+/// room report it, free every stale list and insert once more. The report is printed
+/// between the two locked sections, as upstream.
+fn dlist_alloc(ch: usize, dwords: u32) -> Result<u32, RangeError> {
+    let first = DLIST_ALLOC.with(|s| (s.pool.alloc(ch, dwords), s.pool.held()));
+    let (res, held) = match first {
+        (Err(RangeError::NoSpace | RangeError::OutOfHandles), _) => {
+            kernel::pr_err!(
+                "pigra-drm: Failed to allocate DLIST entry. Requested size={}. ret={}\n",
+                dwords,
+                enospc(),
+            );
+            let (freed, res, held) = DLIST_ALLOC.with(|s| {
+                let freed = s.pool.force_free_stale();
+                (freed, s.pool.alloc(ch, dwords), s.pool.held())
+            });
+            DLIST_FORCED_REUSE_COUNT.fetch_add(check_freed(freed), Ordering::Relaxed);
+            (res, held)
         }
-    }
-
-    /// Free every stale entry regardless of its stamp (vc4_hvs.c:1126-1129).
-    /// Returns how many were freed.
-    fn force_free_stale(&mut self) -> u32 {
-        let mut n = 0;
-        for i in 0..DLIST_HANDLES {
-            if matches!(self.slots[i], DlistSlot::Stale(_)) {
-                self.release(i);
-                n += 1;
-            }
-        }
-        n
-    }
-
-    /// `vc4_hvs_alloc_dlist_entry` (vc4_hvs.c:1090-1142), with the sweep run
-    /// first instead of from the EOF IRQ.
-    fn alloc(&mut self, ch: usize, dwords: u32) -> Result<u32, RangeError> {
-        if let Some((frcnt, active)) = self.sample() {
-            self.sweep(&frcnt, &active);
-        }
-        let h = match self.core.alloc(dwords) {
-            Ok(h) => h,
-            Err(RangeError::NoSpace | RangeError::OutOfHandles) => {
-                kernel::pr_err!(
-                    "pigra-drm: Failed to allocate DLIST entry. Requested size={}. ret={}\n",
-                    dwords,
-                    enospc(),
-                );
-                let n = self.force_free_stale();
-                DLIST_FORCED_REUSE_COUNT.fetch_add(n, Ordering::Relaxed);
-                self.core.alloc(dwords)?
-            }
-            Err(e) => return Err(e),
-        };
-        let raw = h.into_raw();
-        let Some(i) = Self::slot_index(u32::from(raw)) else {
-            // Unreachable, `RangeCore` hands out 1..=DLIST_HANDLES; reported all
-            // the same.
-            hw_ref_rejected("dlist", "alloc", u32::from(raw), RangeError::InvalidHandle);
-            return Err(RangeError::InvalidHandle);
-        };
-        let entry = self.core.snapshot(raw).and_then(|a| {
-            DlistEntry::new(
-                Region {
-                    start: a.start,
-                    len: a.len,
-                },
-                ch,
-            )
-            .ok()
-        });
-        match entry {
-            Some(e) => {
-                self.slots[i] = DlistSlot::Live(e);
-                let held = self.slots.iter().filter(|s| !matches!(s, DlistSlot::Free)).count();
-                DLIST_HANDLES_HWM.fetch_max(u32::try_from(held).unwrap_or(u32::MAX), Ordering::Relaxed);
-                Ok(u32::from(raw))
-            }
-            None => {
-                // Unreachable: the handle was just allocated and `ch` is a
-                // validated channel. Give the range back and refuse.
-                self.release(i);
-                Err(RangeError::InvalidHandle)
-            }
-        }
-    }
-
-    /// `vc4_hvs_mark_dlist_entry_stale` (vc4_hvs.c:1156-1194). Returns the
-    /// retired list's channel and start when the hardware was pointed at it.
-    fn retire(&mut self, id: u32, programmed: bool) -> Result<Option<(usize, u32)>, ()> {
-        let i = Self::slot_index(id).ok_or(())?;
-        let DlistSlot::Live(mut e) = self.slots[i] else {
-            return Err(());
-        };
-        if programmed {
-            e.mark_programmed();
-        }
-        let installed = e.programmed();
-        let retired = if installed {
-            match self.sample().and_then(|(frcnt, _)| frcnt.get(e.channel()).copied()) {
-                Some(frcnt) => e.retire(frcnt),
-                // No HVS left to read FRCNT from: the device is torn down
-                // (`drm_mode_config_cleanup` after the unbind) and nothing scans
-                // the list, so it is freed at once.
-                None => Retired::FreeNow(e.region()),
-            }
-        } else {
-            // Never programmed: freed at once (vc4_hvs.c:1176-1181); the
-            // frame count is not consulted on this arm.
-            e.retire(0)
-        };
-        match retired {
-            Retired::FreeNow(_) => self.release(i),
-            Retired::Stale(s) => self.slots[i] = DlistSlot::Stale(s),
-        }
-        Ok(if installed {
-            Some((e.channel(), e.region().start))
-        } else {
-            None
-        })
-    }
+        r => r,
+    };
+    DLIST_HANDLES_HWM.fetch_max(u32::try_from(held).unwrap_or(u32::MAX), Ordering::Relaxed);
+    res
 }
 
 /// CRTC `.atomic_check`: allocate the CRTC state's display list of `dwords` (sum
 /// of the planes' `dlist_count`, plus 1 for END) on HVS channel `ch` and return
 /// its id in `*id` (`vc4_hvs_atomic_check`, vc4_hvs.c:1639-1690). A fresh list
 /// every check, TEST_ONLY included; the caller skips it for a CRTC with no channel
-/// (`crtc_state->enable == 0`, vc4_kms.c:1040-1063, vc4_hvs.c:1102-1103). Stale
-/// lists whose frame has passed are freed first; on exhaustion every stale list is
-/// freed by force and the allocation retried (vc4_hvs.c:1116-1134). Returns 0,
-/// -EINVAL (bad argument) or -ENOSPC.
+/// (`crtc_state->enable == 0`, vc4_kms.c:1040-1063, vc4_hvs.c:1102-1103). On
+/// exhaustion every stale list is freed by force and the allocation retried
+/// (vc4_hvs.c:1116-1134). Returns 0, -EINVAL (bad argument) or -ENOSPC.
 ///
 /// # Safety
 ///
@@ -728,7 +661,7 @@ pub unsafe extern "C" fn pigra_drm_crtc_dlist_alloc(ch: u32, dwords: u32, id: *m
     if id.is_null() || ch as usize >= NUM_CHANNELS || dwords == 0 {
         return einval();
     }
-    match DLIST_ALLOC.with(|p| p.alloc(ch as usize, dwords)) {
+    match dlist_alloc(ch as usize, dwords) {
         Ok(raw) => {
             // SAFETY: non-null and writable (caller contract).
             unsafe { *id = raw };
@@ -746,38 +679,48 @@ pub unsafe extern "C" fn pigra_drm_crtc_dlist_alloc(ch: u32, dwords: u32, id: *m
 /// vc4_crtc.c:1143-1153, through `vc4_hvs_mark_dlist_entry_stale`,
 /// vc4_hvs.c:1156-1194). A list the hardware never saw (`!programmed`: TEST_ONLY,
 /// a failed or aborted commit, an inactive CRTC) is freed at once; an installed
-/// one is stamped `FRCNT(ch) + 1` and freed by a later sweep once the channel's
-/// frame counter reaches the stamp or the channel is off. `id == 0` (no list) is a
-/// no-op, as `!alloc` upstream.
+/// one is stamped `FRCNT(ch) + 1` (the read of vc4_hvs.c:1183) and freed by the
+/// sweep the next end-of-frame interrupts start. `id == 0` (no list) is a no-op, as
+/// `!alloc` upstream.
 ///
 /// # Safety
 ///
 /// Not an `unsafe fn`: no pointer crosses the ABI and `id` is validated. Call from
 /// CRTC state destruction (process context; the one caller,
 /// `pigra_pipe_destroy_crtc_state` in modeset_shim.c, takes no hardware bracket).
-/// The FRCNT read is gated by the pool's `hw_live` flag under the `DLIST_ALLOC`
-/// guard (`set_hw_live`, closed in `PinnedDrop` right after `pigra_drm_hw_kill`):
-/// with the HVS gone `sample` returns `None` and an installed list is freed at
-/// once.
+/// The FRCNT read is gated by `hw_live` under the pool lock ([`set_hw_live`], closed
+/// in `PinnedDrop` right after `pigra_drm_hw_kill`): with the HVS gone nothing scans
+/// the list and it is freed at once.
 #[unsafe(no_mangle)]
 pub extern "C" fn pigra_drm_dlist_retire(id: u32, programmed: bool) {
     if id == 0 {
         return;
     }
-    match DLIST_ALLOC.with(|p| p.retire(id, programmed)) {
-        Ok(Some((ch, start))) => crate::plane_update::live_retire_region(ch, start),
-        Ok(None) => {}
-        Err(()) => hw_ref_rejected("dlist", "retire", id, RangeError::InvalidHandle),
+    let retired = DLIST_ALLOC.with(|s| {
+        let hw_live = s.hw_live;
+        let e = s.pool.retire(id, programmed, |ch| {
+            let (bank, stepping) = if hw_live { hvs()? } else { return None };
+            Some(crate::plane_update::read_frcnt(&bank, stepping, ch))
+        })?;
+        if e.programmed() {
+            // Under the lock, so that no sweep frees the range before the async paths
+            // stop writing to it. Atomics only.
+            crate::plane_update::live_retire_region(e.channel(), e.region().start);
+        }
+        Ok(())
+    });
+    if let Err(e) = retired {
+        hw_ref_rejected("dlist", "retire", id, e);
     }
 }
 
 /// The range of live list `id` when it belongs to channel `ch` (the flush's
 /// `vc4_state->mm->mm_node`, vc4_hvs.c:1831).
 pub(crate) fn dlist_region(id: u32, ch: usize) -> Option<Region> {
-    let found = DLIST_ALLOC.with(|p| match DlistPool::slot_index(id).map(|i| p.slots[i]) {
-        Some(DlistSlot::Live(e)) if e.channel() == ch => Some(e.region()),
-        _ => None,
-    });
+    let found = DLIST_ALLOC
+        .with(|s| s.pool.live(id))
+        .filter(|e| e.channel() == ch)
+        .map(|e| e.region());
     if found.is_none() {
         hw_ref_rejected("dlist", "lookup", id, RangeError::InvalidHandle);
     }
@@ -787,20 +730,8 @@ pub(crate) fn dlist_region(id: u32, ch: usize) -> Option<Region> {
 /// `vc4_state->mm->dlist_programmed = true` (vc4_hvs.c:1705) for live list
 /// `id`, just before its LPTRS write.
 pub(crate) fn dlist_mark_programmed(id: u32) {
-    let marked = DLIST_ALLOC.with(|p| {
-        let Some(i) = DlistPool::slot_index(id) else {
-            return false;
-        };
-        match &mut p.slots[i] {
-            DlistSlot::Live(e) => {
-                e.mark_programmed();
-                true
-            }
-            _ => false,
-        }
-    });
-    if !marked {
-        hw_ref_rejected("dlist", "mark", id, RangeError::InvalidHandle);
+    if let Err(e) = DLIST_ALLOC.with(|s| s.pool.mark_programmed(id)) {
+        hw_ref_rejected("dlist", "mark", id, e);
     }
 }
 
@@ -831,12 +762,12 @@ pub(crate) const DLIST_NODES_MAX: usize = DLIST_HANDLES;
 
 /// Copy every allocated list range (live and stale: a stale node is still in
 /// `drm_mm_nodes`, vc4_hvs.c:372-374) into `allocated` and the stale ones into
-/// `stale`, under one guard. Returns both counts (each capped by its slice;
+/// `stale`, under one lock. Returns both counts (each capped by its slice;
 /// `DLIST_NODES_MAX` entries always fit).
 pub(crate) fn dlist_nodes(allocated: &mut [Span], stale: &mut [StaleNode]) -> (usize, usize) {
-    DLIST_ALLOC.with(|p| {
+    DLIST_ALLOC.with(|s| {
         let (mut na, mut ns) = (0, 0);
-        for slot in p.slots.iter() {
+        for slot in s.pool.slots() {
             let region = match slot {
                 DlistSlot::Free => continue,
                 DlistSlot::Live(e) => e.region(),
@@ -868,11 +799,23 @@ pub(crate) fn dlist_nodes(allocated: &mut [Span], stale: &mut [StaleNode]) -> (u
 }
 
 /// Open (`true`, probe, after `HVS_BANK_BASE` is published) or close (`false`,
-/// right after `pigra_drm_hw_kill` in `PinnedDrop`, and in the probe unwind) the
-/// HVS reads of the dlist sweep and retire. Closing waits for a reader already
-/// inside (same guard). The pools themselves are never reset: plane and CRTC
-/// states still hold references until `drm_mode_config_cleanup` destroys them,
-/// which returns every range.
+/// right after `pigra_drm_hw_kill` in `PinnedDrop` and on a register failure, and in
+/// the probe unwind) the HVS reads of the dlist pool. Closing also frees the stale
+/// lists (the channels are off; `vc4_hvs_unbind` removes every node,
+/// vc4_hvs.c:2843-2844) and cancels the sweep work: with `hw_live` false under the
+/// lock no interrupt queues it again. It may sleep.
+///
+/// The live lists and the other pools are never reset: plane and CRTC states still
+/// hold references until `drm_mode_config_cleanup` destroys them, which returns
+/// every range.
 pub(crate) fn set_hw_live(live: bool) {
-    DLIST_ALLOC.with(|p| p.hw_live = live);
+    let freed = DLIST_ALLOC.with(|s| {
+        s.hw_live = live;
+        if live { Freed::default() } else { s.pool.force_free_stale() }
+    });
+    check_freed(freed);
+    if !live {
+        // SAFETY: void FFI; process context, no lock held.
+        unsafe { pigra_drm_dlist_sweep_cancel() };
+    }
 }

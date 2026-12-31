@@ -175,6 +175,11 @@ int pigra_v3d_submit(struct pigra_v3d_job **jobs, void **rs, unsigned int n,
 		     unsigned int *pushed, struct dma_fence **done);
 void pigra_v3d_job_abort(struct pigra_v3d_job *job);
 struct dma_fence *pigra_v3d_job_done_fence(struct pigra_v3d_job *job);
+/* v3d_job_start_stats of a hardware job, called by its own pigra_v3d_rs_run
+ * where upstream's run_job calls it: after the cache invalidate, right before
+ * the perfmon start and the register writes.
+ */
+void pigra_v3d_job_start_run_stats(struct pigra_v3d_job *job);
 
 /* The hardware completion of `queue` (one of PIGRA_V3D_QUEUE_*, fence_shim.h),
  * called from its hard IRQ: upstream's v3d_irq_signal_fence (7.4
@@ -279,7 +284,8 @@ u32 pigra_v3d_rs_ablate_unbind_drain_ms(void);
 
 /* Rust (kernel/v3d/drm.rs): the hardware half of a job of queue `queue`,
  * given its `rs` payload:
- *   run: the register writes of upstream's run_job (bin, render, TFU, CSD),
+ *   run: the cache invalidate, the stats and perfmon start and the register
+ *        writes of upstream's run_job (bin, render, TFU, CSD),
  *        or the whole job (cache clean, CPU); `job` is the C job (the CPU
  *        job's TIMESTAMP_QUERY reads its finished fence, job_done_fence);
  *        0 or a negative errno, process context;

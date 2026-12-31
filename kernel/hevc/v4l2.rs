@@ -179,6 +179,10 @@ unsafe extern "C" {
     /// atomic static.
     pub(crate) fn pigra_hevc_ktime_ns() -> u64;
 
+    /// FFI: `pigra_hevc_claim_regs` (see `v4l2_shim.c`): claims the address
+    /// ranges of the decoder's registers for the bind, 0 or a negative errno.
+    pub(crate) fn pigra_hevc_claim_regs(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+
     // ── The clock's rate (hevc_d_hw.c:317, :330, :377-396) ──────────────
 
     /// FFI: `pigra_hevc_firmware_max_clock_rate` (see `v4l2_shim.c`). Mirror
@@ -335,7 +339,7 @@ pub(crate) fn v4l2_publish(dev: &Device<Bound>) -> Result<()> {
     let rc = unsafe { pigra_hevc_video_register_device(vfd, hevc_dev) };
     if rc != 0 {
         dev_err!(dev, "pigra-hevc: video_register_device failed ({})\n", rc);
-        return Err(EIO);
+        return Err(Error::from_errno(rc));
     }
 
     // Success: stash vfd for unregister path.

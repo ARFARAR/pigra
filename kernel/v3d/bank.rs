@@ -4,6 +4,7 @@
 //! it in `KernelBank`, and delegate to the path-included `crate::mirror`
 //! (pigra-drm) for all register-level logic.
 
+use kernel::bindings;
 use kernel::device::Bound;
 use kernel::device::Device;
 use kernel::io::mem::DevresIoMem;
@@ -20,7 +21,7 @@ use kernel::sizes::SZ_16K;
 pub(crate) const SMS_REG_SIZE: usize = 0x700;
 
 use crate::pigra_regs::V3D_GEN_71;
-use crate::mirror::irq::{CoreIrqEvents, HubIrqEvents};
+use crate::mirror::irq::{CoreIrqEvents, HubIrqEvents, MmuViolation, MmuViolationKind};
 use crate::mmio_adapter::KernelBank;
 
 // drm.rs names it as `crate::bank::V3dInfo`.
@@ -50,6 +51,41 @@ pub(crate) type CoreDevres = DevresIoMem<SZ_16K>;
 /// `io_view_assert`, `io.rs:269`) at link time.
 pub(crate) type SmsDevres = DevresIoMem<SMS_REG_SIZE>;
 
+/// `ktime_get_raw()`, the clock of upstream's `wait_for`, in ns.
+fn ktime_raw_ns() -> u64 {
+    // SAFETY: `ktime_get_raw` has no preconditions.
+    (unsafe { bindings::ktime_get_raw() }) as u64
+}
+
+/// Upstream's `wait_for(COND, 100)` (7.4 `v3d_drv.h:562-589`): `true` once
+/// `cond` holds, `false` after 100 ms of `ktime_get_raw`, sleeping between two
+/// looks as upstream does (`usleep_range(w, 2 * w)`, `:581`). Upstream sleeps in
+/// every wait it has, so this is the wait of every caller that may sleep. Never
+/// under a spinlock or `Devres::try_access` (an RCU read section).
+pub(crate) fn wait_for_100ms(cond: &mut dyn FnMut() -> bool) -> bool {
+    kernel::task::might_sleep();
+    crate::mirror::wait::wait_for(cond, ktime_raw_ns, |us| {
+        let us = us as kernel::ffi::c_ulong;
+        // SAFETY: may sleep (above). `usleep_range` is this call in this state
+        // (7.4 `include/linux/delay.h:77-80`); the kernel's Rust `fsleep`
+        // busy-waits for the first, 10 us one.
+        unsafe {
+            bindings::usleep_range_state(
+                us,
+                2 * us,
+                kernel::task::TASK_UNINTERRUPTIBLE as kernel::ffi::c_uint,
+            )
+        };
+    })
+}
+
+/// [`wait_for_100ms`] for a caller that must not sleep: the same 100 ms, spinning.
+/// Its one user is the binner OOM attach, under the BIN slot's spinlock
+/// (`crate::overflow::OomAttach::attach`, deviation DEV-79).
+pub(crate) fn wait_for_100ms_atomic(cond: &mut dyn FnMut() -> bool) -> bool {
+    crate::mirror::wait::wait_for(cond, ktime_raw_ns, |_| kernel::processor::cpu_relax())
+}
+
 /// Thin wrapper around `crate::mirror::probe::probe`. Delegates all register
 /// read and decode logic to the path-included pigra-drm mirror.
 pub(crate) fn probe_v3d_info(dev: &Device<Bound>, hub: &HubDevres) -> Result<V3dInfo> {
@@ -69,15 +105,24 @@ pub(crate) fn handle_core_irq(dev: &Device<Bound>, core: &CoreDevres) -> Result<
     Ok(crate::mirror::irq::handle_core(&bank, V3D_GEN_71))
 }
 
-/// Thin wrapper around `crate::mirror::irq::handle_hub`. `va_width` comes from
-/// `V3dInfo::va_width` obtained at probe. Delegates IRQ ack and decode to
-/// the path-included pigra-drm mirror.
-pub(crate) fn handle_hub_irq(
+/// Thin wrapper around `crate::mirror::irq::handle_hub`. Delegates IRQ ack and
+/// decode to the path-included pigra-drm mirror.
+pub(crate) fn handle_hub_irq(dev: &Device<Bound>, hub: &HubDevres) -> Result<HubIrqEvents> {
+    let access = (*hub).access(dev)?;
+    let bank = KernelBank::new(access);
+    Ok(crate::mirror::irq::handle_hub(&bank, V3D_GEN_71))
+}
+
+/// Thin wrapper around `crate::mirror::irq::read_mmu_violation`, for a hub IRQ
+/// whose `mmu` has a bit set. `va_width` comes from `V3dInfo::va_width`
+/// obtained at probe.
+pub(crate) fn read_hub_mmu_violation(
     dev: &Device<Bound>,
     hub: &HubDevres,
     va_width: u32,
-) -> Result<HubIrqEvents> {
+    kind: MmuViolationKind,
+) -> Result<MmuViolation> {
     let access = (*hub).access(dev)?;
     let bank = KernelBank::new(access);
-    Ok(crate::mirror::irq::handle_hub(&bank, V3D_GEN_71, va_width))
+    Ok(crate::mirror::irq::read_mmu_violation(&bank, V3D_GEN_71, va_width, kind))
 }

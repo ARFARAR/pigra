@@ -754,13 +754,10 @@ fn run(cell: &Cell) -> Result<Outcome, String> {
             c_out.lbm_size, c_out.lbm_alloc_size
         ));
     }
-    for i in 0..n {
+    for (i, &want) in c_out.upm_size.iter().enumerate().take(n) {
         let u = upm_size(&r_in, i, UPM_BUFF_LINES_LOG2).bytes as u32;
-        if u != c_out.upm_size[i] {
-            return Err(format!(
-                "{tag}: UPM plane {i} mirror {u} upstream {}",
-                c_out.upm_size[i]
-            ));
+        if u != want {
+            return Err(format!("{tag}: UPM plane {i} mirror {u} upstream {want}"));
         }
     }
     Ok(Outcome::Built)

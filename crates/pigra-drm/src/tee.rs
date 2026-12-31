@@ -32,15 +32,17 @@ use crate::pigra_regs::sms::{self, V3D_SMS_TEE_CS};
 /// # Arguments
 ///
 /// * `sms_bank` — MMIO bank mapped to the SMS register block.
-/// * `max_iters` — Poll-loop bound. Upstream uses a 100 ms `wait_for`; callers
-///   should size this to at least a few thousand iterations on A76.
+/// * `wait_for` — upstream's `wait_for(COND, 100)` (`super::wait`).
 ///
 /// # Errors
 ///
 /// Returns `Err(TeeError::StuckInTransient)` if `STATE` does not reach `IDLE`
-/// within `max_iters`. Callers should log the error and propagate `ETIMEDOUT`
+/// in the time of `wait_for`. Callers should log the error and propagate `ETIMEDOUT`
 /// to userspace — recovery is best-effort.
-pub fn clear_power_off<S: MmioBank>(sms_bank: &S, max_iters: u32) -> Result<(), TeeError> {
+pub fn clear_power_off<S: MmioBank>(
+    sms_bank: &S,
+    mut wait_for: impl FnMut(&mut dyn FnMut() -> bool) -> bool,
+) -> Result<(), TeeError> {
     // Write CLEAR_POWER_OFF to TEE_CS. Mirrors:
     //   V3D_SMS_WRITE(V3D_SMS_TEE_CS, V3D_SMS_CLEAR_POWER_OFF);
     // in v3d_resume_sms (7.2 v3d_power.c:17).
@@ -50,15 +52,14 @@ pub fn clear_power_off<S: MmioBank>(sms_bank: &S, max_iters: u32) -> Result<(), 
     //   wait_for((V3D_GET_FIELD(V3D_SMS_READ(V3D_SMS_TEE_CS), V3D_SMS_STATE)
     //             == V3D_SMS_IDLE), 100)
     // in v3d_resume_sms (7.2 v3d_power.c:19-23; returns -ETIMEDOUT on failure).
-    for _ in 0..max_iters {
+    if wait_for(&mut || {
         let val = sms_bank.read32(V3D_SMS_TEE_CS);
-        let state = (val & sms::cs::STATE_MASK) >> sms::cs::STATE_SHIFT;
-        if state == sms::state::IDLE {
-            return Ok(());
-        }
-        core::hint::spin_loop();
+        (val & sms::cs::STATE_MASK) >> sms::cs::STATE_SHIFT == sms::state::IDLE
+    }) {
+        Ok(())
+    } else {
+        Err(TeeError::StuckInTransient)
     }
-    Err(TeeError::StuckInTransient)
 }
 
 /// Put V3D 7.1 SMS into `POWER_OFF` state by writing `POWER_OFF` to
@@ -82,17 +83,20 @@ pub fn clear_power_off<S: MmioBank>(sms_bank: &S, max_iters: u32) -> Result<(), 
 /// # Arguments
 ///
 /// * `sms_bank` — MMIO bank mapped to the SMS register block.
-/// * `max_iters` — Poll-loop bound. Upstream uses 100 ms `wait_for`.
+/// * `wait_for` — upstream's `wait_for(COND, 100)` (`super::wait`).
 ///
 /// # Errors
 ///
 /// Returns `Err(TeeError::StuckInTransient)` if `STATE` does not reach
-/// `POWER_OFF_STATE` within `max_iters`. The one caller is the runtime
+/// `POWER_OFF_STATE` in the time of `wait_for`. The one caller is the runtime
 /// suspend (`kernel/v3d/runtime_ops.rs`): on `Err` it counts
 /// `V3D_TEE_POWER_OFF_FAIL`, prints upstream's «Failed to power off SMS»
 /// (`v3d_power.c:40`), unwinds and returns `-ETIMEDOUT` as upstream does
 /// (`v3d_power.c:64-70`).
-pub fn power_off<S: MmioBank>(sms_bank: &S, max_iters: u32) -> Result<(), TeeError> {
+pub fn power_off<S: MmioBank>(
+    sms_bank: &S,
+    mut wait_for: impl FnMut(&mut dyn FnMut() -> bool) -> bool,
+) -> Result<(), TeeError> {
     // Write POWER_OFF to TEE_CS. Mirrors:
     //   V3D_SMS_WRITE(V3D_SMS_TEE_CS, V3D_SMS_POWER_OFF);
     // in v3d_suspend_sms (7.2 v3d_power.c:36).
@@ -102,15 +106,14 @@ pub fn power_off<S: MmioBank>(sms_bank: &S, max_iters: u32) -> Result<(), TeeErr
     //   wait_for((V3D_GET_FIELD(V3D_SMS_READ(V3D_SMS_TEE_CS), V3D_SMS_STATE)
     //             == V3D_SMS_POWER_OFF_STATE), 100)
     // in v3d_suspend_sms (7.2 v3d_power.c:38-42; returns -ETIMEDOUT).
-    for _ in 0..max_iters {
+    if wait_for(&mut || {
         let val = sms_bank.read32(V3D_SMS_TEE_CS);
-        let state = (val & sms::cs::STATE_MASK) >> sms::cs::STATE_SHIFT;
-        if state == sms::state::POWER_OFF_STATE {
-            return Ok(());
-        }
-        core::hint::spin_loop();
+        (val & sms::cs::STATE_MASK) >> sms::cs::STATE_SHIFT == sms::state::POWER_OFF_STATE
+    }) {
+        Ok(())
+    } else {
+        Err(TeeError::StuckInTransient)
     }
-    Err(TeeError::StuckInTransient)
 }
 
 #[cfg(test)]
@@ -118,7 +121,7 @@ mod tests {
     extern crate std;
     use super::*;
     use crate::pigra_regs::sms;
-    use pigra_test_bank::StatefulBank;
+    use pigra_test_bank::{StatefulBank, looks};
     use std::collections::HashMap;
 
     /// Build a TEE_CS StatefulBank that starts in POWER_OFF and transitions to
@@ -142,7 +145,7 @@ mod tests {
     #[test]
     fn clear_power_off_transitions_to_idle() {
         let bank = power_off_then_idle();
-        let result = clear_power_off(&bank, 16);
+        let result = clear_power_off(&bank, looks(16));
         assert_eq!(result, Ok(()));
 
         // Verify the CLEAR_POWER_OFF write was issued to the correct register.
@@ -163,7 +166,7 @@ mod tests {
             }
         });
 
-        let result = clear_power_off(&stuck, 4);
+        let result = clear_power_off(&stuck, looks(4));
         assert_eq!(result, Err(TeeError::StuckInTransient));
     }
 
@@ -180,7 +183,7 @@ mod tests {
             }
         });
 
-        let result = clear_power_off(&already_idle, 16);
+        let result = clear_power_off(&already_idle, looks(16));
         assert_eq!(result, Ok(()));
 
         // Write still issued even when already IDLE.

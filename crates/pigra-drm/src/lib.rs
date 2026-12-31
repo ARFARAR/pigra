@@ -41,8 +41,10 @@ pub mod submit;
 pub mod tee;
 pub mod tfu;
 pub mod timeout;
+pub mod wait;
 
-pub(crate) mod util;
+#[cfg(test)]
+mod util;
 
 pub use error::{
     CacheError, GmpError, MmuError, PerfmonError, ProbeError, SmsError, SubmitError, TeeError,

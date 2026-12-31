@@ -21,8 +21,10 @@ pub(crate) const JOB_STATE_PREPARED: u32 = 3;
 pub(crate) const JOB_STATE_P1_DONE: u32 = 4;
 /// Phase 1 failed: `phase1_check` returned an error, the pool realloc or the
 /// re-arm failed or ran out of retries
-/// (`submit::HEVC_P1_REALLOC_MAX_RETRIES`), or the arm itself failed. An
-/// exhausted pool alone does not lead here: it is grown and Phase 1 re-run
+/// (`submit::HEVC_P1_REALLOC_MAX_RETRIES`), or the arm itself failed. Or the
+/// frame was refused before Phase 1 and waits behind older ones
+/// (`submit::pigra_hevc_rs_queue_refused`), upstream's
+/// `HEVC_D_DECODE_ERROR_DONE`. An exhausted pool alone does not lead here: it is grown and Phase 1 re-run
 /// (`ReallocRerunP1`). `JobPhase::P1Errored` of the state machine, whose
 /// `PopCompleteError` completes the job at the head of the queue.
 pub(crate) const JOB_STATE_P1_ERRORED: u32 = 5;
@@ -42,7 +44,8 @@ pub(crate) struct PigraHevcJob {
     pub(crate) cmd_dma: u64,
     /// Which of the stream's `HEVC_DEC_ENV_COUNT` command buffers this job
     /// holds while queued (`prepare_job` skips those held by queued jobs, as
-    /// upstream's `dec_env` free list does).
+    /// upstream's `dec_env` free list does). `submit::HEVC_NO_SLOT` in a
+    /// refused job.
     pub(crate) cmd_idx: u8,
     /// Number of command list entries (`RPI_CFNUM`).
     pub(crate) cmd_len: u32,
@@ -60,11 +63,13 @@ pub(crate) struct PigraHevcJob {
     /// `0..HEVC_P2BUF_COUNT`. `prepare_job` takes the first slot no queued job
     /// of the stream holds, and the job holds it while queued. When Phase 1
     /// runs out of space, this slot is the one that grows.
+    /// `submit::HEVC_NO_SLOT` in a refused job.
     pub(crate) p2buf_idx: u8,
     /// The stream whose pools `p2buf_idx` and `cmd_idx` index. Valid for the
     /// job's whole life: the job counts itself in `StreamPools::jobs` until
     /// its `Drop`, and `pigra_hevc_rs_h265_stop` frees the stream only at 0
-    /// (and leaks it otherwise).
+    /// (and leaks it otherwise). Null only in a refused job of a ctx without
+    /// a stream.
     pub(crate) stream: *const crate::submit::StreamPools,
 
     /// Phase 2 register values for `program_phase2_frame`.
@@ -113,7 +118,7 @@ pub(crate) struct PigraHevcJob {
     /// (:1957-1979).
     pub(crate) dpbno_col: Option<u8>,
 
-    /// When `prepare_job` built the job. The watchdog expiry kills the queue
+    /// When the job was built. The watchdog expiry kills the queue
     /// head only if this is older than `HEVC_WATCHDOG_TIMEOUT_MS`, so a stale
     /// expiry is harmless. The age also counts the time in the queue and any
     /// sleep of the IRQ thread under the queue mutex; that is why the expiry

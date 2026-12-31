@@ -15,14 +15,6 @@ use crate::mirror::pigra_pv;
 use crate::pigra_asm::MmioBankWrite;
 use crate::pigra_regs::pv::{PV_CONTROL, PV_V_CONTROL};
 
-/// Iteration cap for `pigra_pv::runtime::disable` (VIDEN poll); upstream waits
-/// 1 ms (vc4_crtc.c:533).
-const MAX_VIDEN_POLL_ITERS: u32 = 10_000;
-
-/// Iteration cap for `pigra_hvs::channel::stop_channel`. Mirrors the
-/// `HVS_STOP_MAX_ITERS` value of mode_configure's `crtc_disable` stop.
-const MAX_STOP_CHANNEL_ITERS: u32 = 10_000;
-
 /// The one error of the firmware-quiesce sequence.
 pub(crate) enum DisableAtBootError {
     /// `pm_runtime_resume_and_get` on the HDMI device failed; upstream returns
@@ -48,15 +40,14 @@ pub(crate) enum DisableAtBootError {
 /// vc4_crtc.c:1355-1357). A hook that cannot find its banks is logged and
 /// skipped; the PV and HVS steps run either way.
 ///
-/// A poll that times out in step 1 or 4 is logged and the sequence goes on, as
-/// upstream's does: the VIDEN poll ends in a `WARN_ONCE` (vc4_crtc.c:533-534),
-/// the MODE check of `__vc6_hvs_stop_channel` in a `WARN_ON_ONCE`
-/// (vc4_hvs.c:1599-1601), and `vc4_crtc_disable` returns 0 either way. Step 3 is
-/// what stops a PV whose VIDEN poll timed out, and nothing else quiesces this
-/// head before its first enable.
+/// A poll that times out in step 1 or 4 warns once and the sequence goes on, as
+/// upstream's does (vc4_crtc.c:533-534, vc4_hvs.c:1599-1601), and
+/// `vc4_crtc_disable` returns 0 either way. Step 3 is what stops a PV whose VIDEN
+/// poll timed out, and nothing else quiesces this head before its first enable.
 ///
 /// Returns `Ok(true)` if the quiesce ran, `Ok(false)` if the pipeline was
-/// already idle, and `Err` only if the HDMI runtime-PM get failed, before any
+/// already idle or the PV is routed to another encoder (a `WARN_ON`, vc4_crtc.c:602),
+/// and `Err` only if the HDMI runtime-PM get failed, before any
 /// write (vc4_crtc.c:612-614).
 pub(crate) fn disable_pv_if_firmware_active(
     pv_bank: &impl MmioBankWrite,
@@ -84,6 +75,10 @@ pub(crate) fn disable_pv_if_firmware_active(
     if !pigra_pv::disable_at_boot::pv_is_active_from_firmware(pv_bank) {
         return Ok(false);
     }
+    // vc4_crtc.c:601-603: a PV routed to another encoder is left alone.
+    if kernel::warn_on!(pigra_pv::disable_at_boot::encoder_select(pv_bank) != 0) {
+        return Ok(false);
+    }
 
     pr_verbose!("pigra: PV+HVS hot from firmware - quiescing\n");
 
@@ -96,15 +91,8 @@ pub(crate) fn disable_pv_if_firmware_active(
     let _hdmi_pm = crate::mode_configure::boot_hdmi_pm_get(hdmi_instance)
         .map_err(DisableAtBootError::HdmiPmRuntime)?;
 
-    // 1. Clear VIDEN and poll (vc4_crtc.c:531-534); a timeout is upstream's
-    // WARN_ONCE, and the sequence goes on.
-    if let Err(e) = pigra_pv::runtime::disable(pv_bank, MAX_VIDEN_POLL_ITERS) {
-        pr_warn!(
-            "pigra disable_at_boot: ch{} VIDEN clear timed out: {:?}\n",
-            hvs_channel,
-            e
-        );
-    }
+    // 1. Clear VIDEN and wait (vc4_crtc.c:531-534). HDMI n is PVn's encoder.
+    crate::mode_configure::pv_disable(pv_bank, hdmi_instance);
 
     // 2. Stuck-pixel guard, vc4_crtc.c:552 (rationale :536-551).
     crate::mode_configure::pv_stuck_pixel_guard();
@@ -122,21 +110,8 @@ pub(crate) fn disable_pv_if_firmware_active(
     // 3. Clear EN, assert FIFO_CLR (vc4_crtc.c:557).
     pigra_pv::reset::pixelvalve_reset(pv_bank);
 
-    // 4. HVS channel stop (vc4_crtc.c:558, vc4_hvs_stop_channel); a failure is
-    // the WARN_ON_ONCE of __vc6_hvs_stop_channel (vc4_hvs.c:1599-1601), and the
-    // sequence goes on.
-    if let Err(e) = pigra_hvs::channel::stop_channel(
-        hvs_bank,
-        hvs_stepping,
-        hvs_channel,
-        MAX_STOP_CHANNEL_ITERS,
-    ) {
-        pr_warn!(
-            "pigra disable_at_boot: ch{} HVS stop_channel failed: {:?}\n",
-            hvs_channel,
-            e
-        );
-    }
+    // 4. HVS channel stop (vc4_crtc.c:558).
+    crate::mode_configure::hvs_stop_channel(hvs_bank, hvs_stepping, hvs_channel);
 
     // vc4_crtc.c:560-561: encoder post_crtc_powerdown.
     if let Err(e) = crate::mode_configure::hdmi_post_crtc_powerdown_at_boot(hdmi_instance) {

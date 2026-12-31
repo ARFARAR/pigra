@@ -35,37 +35,28 @@ pub struct SubmitCl {
     pub flush_cache: bool,
 }
 
-/// Cache invalidate + binner trigger writes — upstream's `v3d_bin_job_run`
-/// register writes after its `queue_lock` section. The BIN scheduler's job run
-/// calls it; the core IRQ's FLDONE completes the run.
+/// Binner trigger writes — upstream's `v3d_bin_job_run` register writes after
+/// its fence (`v3d_sched.c:218-229`). The BIN scheduler's job run calls it; the
+/// core IRQ's FLDONE completes the run.
 ///
-/// The `V3D_PTB_BPOS = 0` of that lock section (`v3d_sched.c:191-197`) is not
+/// The `V3D_PTB_BPOS = 0` of its `queue_lock` section (`v3d_sched.c:191-197`) is not
 /// here: it is [`super::overflow::clear_bin_overflow`], which the kernel
 /// wrapper writes under the BIN slot's spinlock when it publishes the bin,
-/// i.e. before this function runs.
+/// i.e. before this function runs. Nor is the cache invalidate (`:199`), which
+/// every bin needs: the wrapper calls [`super::cache::invalidate`] first and
+/// starts the job's time and perfmon between the two (`:212-213`), so neither
+/// counts the invalidate.
 ///
 /// Write sequence (when `qma != 0` and `qts != 0`):
-/// 1. `cache::invalidate(core)` — unconditional (mirrors upstream
-///    `v3d_invalidate_caches` called from `v3d_bin_job_run` at
-///    `v3d_sched.c:199`; the `flush_cache` field is informational only).
-/// 2. `CT0QMA = qma`, `CT0QMS = qms` (if `qma != 0`).
-/// 3. `CT0QTS = CT0QTS_ENABLE | qts` (if `qts != 0`).
-/// 4. `CT0QBA = bcl_start`, `CT0QEA = bcl_end` (binner triggers on QEA write).
+/// 1. `CT0QMA = qma`, `CT0QMS = qms` (if `qma != 0`).
+/// 2. `CT0QTS = CT0QTS_ENABLE | qts` (if `qts != 0`).
+/// 3. `CT0QBA = bcl_start`, `CT0QEA = bcl_end` (binner triggers on QEA write).
 ///
 /// `INT_CLR` is not written here: a render may be running and its completion
 /// would be lost. Upstream acks only in `v3d_irq` (`v3d_irq.c:113-115`).
 ///
 /// `_ver` is reserved for future V3D-gen branching (Pi 5 / V3D 7.1 only).
 pub fn submit_cl_arm_bin<C: MmioBank>(core: &C, _ver: u32, job: &SubmitCl) {
-    // Unconditional cache invalidate: mirrors upstream `v3d_bin_job_run`
-    // (v3d_sched.c:199), which calls `v3d_invalidate_caches(v3d)` without any
-    // userspace flag gate. The `DRM_V3D_SUBMIT_CL_FLUSH_CACHE` flag in
-    // upstream `v3d_submit.c:1166+` queues a separate post-render cache-clean
-    // job (`V3D_CACHE_CLEAN`); it does not gate the per-job invalidate. That
-    // clean job is the kernel's CACHE_CLEAN queue (`kernel/v3d/drm.rs`
-    // `cl_clean_run`), so the `flush_cache` field is informational here.
-    super::cache::invalidate(core);
-
     if job.qma != 0 {
         core.write32(V3D_CLE_CT0QMA, job.qma);
         core.write32(V3D_CLE_CT0QMS, job.qms);
@@ -79,25 +70,18 @@ pub fn submit_cl_arm_bin<C: MmioBank>(core: &C, _ver: u32, job: &SubmitCl) {
 }
 
 /// Render-thread trigger writes — upstream's `v3d_render_job_run` register
-/// writes. The RENDER scheduler's job run calls it; the core IRQ acks and
-/// completes FRDONE.
-///
-/// Emits exactly four writes (mirrors upstream `v3d_render_job_run` at
-/// `v3d_sched.c:275-297`): L2TCACTL flush + SLCACTL invalidate
-/// (unconditional; the `flush_cache` field is informational only), then
-/// `CT1QBA = rcl_start`, `CT1QEA = rcl_end`.
+/// writes after its fence (`v3d_sched.c:278-279`): `CT1QBA = rcl_start`,
+/// `CT1QEA = rcl_end`. The RENDER scheduler's job run calls it; the core IRQ
+/// acks and completes FRDONE. The cache invalidate (`:257`) comes before it, as
+/// for [`submit_cl_arm_bin`].
 ///
 /// `_ver` is reserved for future V3D-gen branching (Pi 5 / V3D 7.1 only).
 pub fn submit_cl_arm_render<C: MmioBank>(core: &C, _ver: u32, job: &SubmitCl) {
-    // Unconditional cache invalidate: mirrors upstream `v3d_render_job_run`
-    // (v3d_sched.c:257), which calls `v3d_invalidate_caches(v3d)` without any
-    // userspace flag gate.
     // `flush_cache` is not acted on here: the post-render cache clean is a
     // polling op (`cache::clean`) run by the CACHE_CLEAN job that follows the
     // render (kernel/v3d/drm.rs `cl_clean_run`) — upstream's separate
     // V3D_CACHE_CLEAN job, not the CL arm path.
     let _ = job.flush_cache;
-    super::cache::invalidate(core);
     core.write32(V3D_CLE_CT1QBA, job.rcl_start);
     core.write32(V3D_CLE_CT1QEA, job.rcl_end);
 }
@@ -136,10 +120,12 @@ pub fn submit_cl_sync<C: MmioBank>(
     use crate::pigra_regs::ctl::{V3D_CTL_INT_STS, int::FRDONE};
 
     super::overflow::clear_bin_overflow(core);
+    super::cache::invalidate(core);
     submit_cl_arm_bin(core, ver, job);
     poll_set(core, V3D_CTL_INT_STS, FLDONE, max_iters).map_err(|_| SubmitError::BinTimeout)?;
     core.write32(V3D_CTL_INT_CLR, FLDONE);
 
+    super::cache::invalidate(core);
     submit_cl_arm_render(core, ver, job);
     poll_set(core, V3D_CTL_INT_STS, FRDONE, max_iters).map_err(|_| SubmitError::RenderTimeout)?;
     core.write32(V3D_CTL_INT_CLR, FRDONE);
@@ -392,93 +378,35 @@ mod tests {
         );
     }
 
-    /// `submit_cl_arm_bin` with `qma != 0` and `qts != 0` emits exactly 7
-    /// writes, upstream's `v3d_bin_job_run` after its `queue_lock` section:
-    /// L2T flush → SLC inv → CT0QMA → CT0QMS → CT0QTS → CT0QBA → CT0QEA. No
-    /// BPOS: that is `overflow::clear_bin_overflow`, written under the BIN
-    /// slot's lock at publish.
+    /// `submit_cl_arm_bin` with `qma != 0` and `qts != 0` writes the five CT0
+    /// registers of `v3d_bin_job_run` (v3d_sched.c:218-229) in its order and
+    /// nothing else: neither the BPOS of the publish nor the cache invalidate,
+    /// which the wrapper makes before the job's time and perfmon start.
     #[test]
-    fn arm_bin_full_emits_seven_writes_with_qma_qts() {
-        use crate::pigra_regs::ctl::{
-            V3D_CTL_L2TCACTL, V3D_CTL_SLCACTL, l2tcactl, ptb::V3D_PTB_BPOS, slcactl,
-        };
-
-        let job = make_job(false); // flush_cache=false; the invalidate is unconditional
+    fn arm_bin_writes_only_the_ct0_registers() {
         let bank = RecordingBank::new();
-
-        submit_cl_arm_bin(&bank, 71, &job);
-
-        let writes = bank.writes.borrow();
-        // L2T(1) + SLC(1) + CT0QMA(1) + CT0QMS(1) + CT0QTS(1) + CT0QBA(1) +
-        // CT0QEA(1) = 7
+        submit_cl_arm_bin(&bank, 71, &make_job(false));
         assert_eq!(
-            writes.len(),
-            7,
-            "arm_bin: expected 7 writes (cache unconditional), got: {writes:?}"
-        );
-        assert!(
-            writes.iter().all(|&(off, _)| off != V3D_PTB_BPOS),
-            "the arm writes no BPOS: {writes:?}"
-        );
-        let expected_l2t = l2tcactl::L2TFLS | (l2tcactl::FLM_FLUSH << l2tcactl::FLM_SHIFT);
-        let expected_slc = (slcactl::INVALIDATE_ALL << slcactl::TVCCS_SHIFT)
-            | (slcactl::INVALIDATE_ALL << slcactl::TDCCS_SHIFT)
-            | (slcactl::INVALIDATE_ALL << slcactl::UCC_SHIFT)
-            | (slcactl::INVALIDATE_ALL << slcactl::ICC_SHIFT);
-        assert_eq!(writes[0], (V3D_CTL_L2TCACTL, expected_l2t), "L2T flush");
-        assert_eq!(writes[1], (V3D_CTL_SLCACTL, expected_slc), "SLC invalidate");
-        assert_eq!(writes[2], (V3D_CLE_CT0QMA, 0xA000), "CT0QMA");
-        assert_eq!(writes[3], (V3D_CLE_CT0QMS, 0x1000), "CT0QMS");
-        assert_eq!(
-            writes[4],
-            (V3D_CLE_CT0QTS, CT0QTS_ENABLE | 0x5000),
-            "CT0QTS"
-        );
-        assert_eq!(writes[5], (V3D_CLE_CT0QBA, 0x1000), "CT0QBA");
-        assert_eq!(
-            writes[6],
-            (V3D_CLE_CT0QEA, 0x2000),
-            "CT0QEA triggers binner"
+            *bank.writes.borrow(),
+            [
+                (V3D_CLE_CT0QMA, 0xA000),
+                (V3D_CLE_CT0QMS, 0x1000),
+                (V3D_CLE_CT0QTS, CT0QTS_ENABLE | 0x5000),
+                (V3D_CLE_CT0QBA, 0x1000),
+                (V3D_CLE_CT0QEA, 0x2000),
+            ]
         );
     }
 
-    /// `submit_cl_arm_render` emits exactly 4 writes: L2T flush, SLC inv,
-    /// CT1QBA, CT1QEA.
+    /// `submit_cl_arm_render` writes CT1QBA, then CT1QEA (v3d_sched.c:278-279),
+    /// and nothing else.
     #[test]
-    fn arm_render_emits_four_writes() {
-        use crate::pigra_regs::ctl::{V3D_CTL_L2TCACTL, V3D_CTL_SLCACTL, l2tcactl, slcactl};
-
-        let job = make_job(false);
+    fn arm_render_writes_only_the_ct1_registers() {
         let bank = RecordingBank::new();
-
-        submit_cl_arm_render(&bank, 71, &job);
-
-        let writes = bank.writes.borrow();
+        submit_cl_arm_render(&bank, 71, &make_job(false));
         assert_eq!(
-            writes.len(),
-            4,
-            "arm_render: expected 4 writes (cache unconditional), got: {writes:?}"
-        );
-        let expected_l2t = l2tcactl::L2TFLS | (l2tcactl::FLM_FLUSH << l2tcactl::FLM_SHIFT);
-        let expected_slc = (slcactl::INVALIDATE_ALL << slcactl::TVCCS_SHIFT)
-            | (slcactl::INVALIDATE_ALL << slcactl::TDCCS_SHIFT)
-            | (slcactl::INVALIDATE_ALL << slcactl::UCC_SHIFT)
-            | (slcactl::INVALIDATE_ALL << slcactl::ICC_SHIFT);
-        assert_eq!(
-            writes[0],
-            (V3D_CTL_L2TCACTL, expected_l2t),
-            "L2T flush first"
-        );
-        assert_eq!(
-            writes[1],
-            (V3D_CTL_SLCACTL, expected_slc),
-            "SLC invalidate second"
-        );
-        assert_eq!(writes[2], (V3D_CLE_CT1QBA, 0x3000), "CT1QBA third");
-        assert_eq!(
-            writes[3],
-            (V3D_CLE_CT1QEA, 0x4000),
-            "CT1QEA triggers render last"
+            *bank.writes.borrow(),
+            [(V3D_CLE_CT1QBA, 0x3000), (V3D_CLE_CT1QEA, 0x4000)]
         );
     }
 }

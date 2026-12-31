@@ -62,8 +62,6 @@ pub struct PostEnableInputs {
     pub vsync_pos: bool,
     /// True for HDMI mode (sets `MODE_HDMI`); false for DVI.
     pub is_hdmi: bool,
-    /// Iteration budget for the HDMI_ACTIVE poll (~1000ms wall-time in C).
-    pub max_iters_active_wait: u32,
 }
 
 /// Program `VID_CTL` and `SCHEDULER_CONTROL`.
@@ -79,11 +77,15 @@ pub struct PostEnableInputs {
 /// 2. `VID_CTL` (hd, RMW): clear `BLANKPIX` (vc4_hdmi.c:1664–1665).
 /// 3. If `is_hdmi`:
 ///    - `SCHEDULER_CONTROL |= MODE_HDMI` (vc4_hdmi.c:1668–1670).
-///    - Poll `HDMI_ACTIVE` up to `max_iters_active_wait` (:1674–1675).
+///    - `wait` for `HDMI_ACTIVE` (:1674–1675).
 ///    - Check that `HDMI_ACTIVE` is still set (the C `WARN_ON` at :1694–1695 is an `Err` here).
 /// 4. Otherwise:
 ///    - `SCHEDULER_CONTROL &= ~MODE_HDMI` (vc4_hdmi.c:1679–1681).
-///    - Poll `!HDMI_ACTIVE` up to `max_iters_active_wait` (:1685–1686).
+///    - `wait` for `!HDMI_ACTIVE` (:1685–1686).
+///
+/// `wait` is upstream's `wait_for(cond, 1000)`: the caller's, because this crate has no clock. It
+/// calls the condition until that is true or the time is up and returns whether it was true.
+/// An `Err` here is a warning upstream, which goes on to the FIFO recenter (:1676, :1687, :1702).
 ///
 /// It does not write `RAM_PACKET_CONFIG`: the master enable follows runtime PM, see
 /// [`ram_packet_resume`] and [`ram_packet_suspend`].
@@ -92,6 +94,7 @@ pub fn post_crtc_enable<C: MmioBank, H: MmioBank>(
     hd: &H,
     hd_layout: &HdRegLayout,
     inputs: &PostEnableInputs,
+    wait: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
 ) -> Result<(), HdmiError> {
     // Step 1: configure VID_CTL  (vc4_hdmi.c:1653–1662)
     // BLANKPIX is preserved here; step 2 clears it.
@@ -123,17 +126,10 @@ pub fn post_crtc_enable<C: MmioBank, H: MmioBank>(
         let reg = hdmi_core.read32(SCHEDULER_CONTROL) | scheduler_control::MODE_HDMI;
         hdmi_core.write32(SCHEDULER_CONTROL, reg);
 
-        // Step 3b: poll HDMI_ACTIVE  (vc4_hdmi.c:1674–1677)
-        let active = poll_until_set(
-            hdmi_core,
-            SCHEDULER_CONTROL,
-            scheduler_control::HDMI_ACTIVE,
-            inputs.max_iters_active_wait,
-        );
-        if !active {
-            return Err(HdmiError::TimeoutWaitingForHdmiActive {
-                iters: inputs.max_iters_active_wait,
-            });
+        // Step 3b: wait for HDMI_ACTIVE  (vc4_hdmi.c:1674–1677)
+        if !wait(&mut || hdmi_core.read32(SCHEDULER_CONTROL) & scheduler_control::HDMI_ACTIVE != 0)
+        {
+            return Err(HdmiError::TimeoutWaitingForHdmiActive);
         }
 
         // Step 3c: WARN_ON check  (vc4_hdmi.c:1694–1695)
@@ -146,17 +142,10 @@ pub fn post_crtc_enable<C: MmioBank, H: MmioBank>(
         let reg = hdmi_core.read32(SCHEDULER_CONTROL) & !scheduler_control::MODE_HDMI;
         hdmi_core.write32(SCHEDULER_CONTROL, reg);
 
-        // Step 4b: poll !HDMI_ACTIVE  (vc4_hdmi.c:1685–1688)
-        let inactive = poll_until_clear(
-            hdmi_core,
-            SCHEDULER_CONTROL,
-            scheduler_control::HDMI_ACTIVE,
-            inputs.max_iters_active_wait,
-        );
-        if !inactive {
-            return Err(HdmiError::TimeoutWaitingForHdmiInactive {
-                iters: inputs.max_iters_active_wait,
-            });
+        // Step 4b: wait for !HDMI_ACTIVE  (vc4_hdmi.c:1685–1688)
+        if !wait(&mut || hdmi_core.read32(SCHEDULER_CONTROL) & scheduler_control::HDMI_ACTIVE == 0)
+        {
+            return Err(HdmiError::TimeoutWaitingForHdmiInactive);
         }
     }
     Ok(())
@@ -256,30 +245,6 @@ pub fn ram_packet_resume<C: MmioBank>(hdmi_core: &C) {
     hdmi_core.write32(RAM_PACKET_CONFIG, RAM_PACKET_CONFIG_ENABLE);
 }
 
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-/// Poll `bank.read32(offset)` until `mask` bits are set.
-/// Returns `true` on success within `max_iters`, `false` on timeout.
-fn poll_until_set<B: MmioBank>(bank: &B, offset: usize, mask: u32, max_iters: u32) -> bool {
-    for _ in 0..max_iters {
-        if bank.read32(offset) & mask != 0 {
-            return true;
-        }
-    }
-    false
-}
-
-/// Poll `bank.read32(offset)` until `mask` bits are clear.
-/// Returns `true` on success within `max_iters`, `false` on timeout.
-fn poll_until_clear<B: MmioBank>(bank: &B, offset: usize, mask: u32, max_iters: u32) -> bool {
-    for _ in 0..max_iters {
-        if bank.read32(offset) & mask == 0 {
-            return true;
-        }
-    }
-    false
-}
-
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -308,6 +273,11 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::vec::Vec;
+
+    /// A `wait` that tests the condition at most `n` times.
+    fn reads(n: u32) -> impl Fn(&mut dyn FnMut() -> bool) -> bool {
+        move |cond| (0..n).any(|_| cond())
+    }
 
     /// Zero-initial StatefulBank with pass-through read hook.
     fn stateful_zero() -> StatefulBank {
@@ -365,8 +335,8 @@ mod tests {
                 hsync_pos: true,
                 vsync_pos: true,
                 is_hdmi: true,
-                max_iters_active_wait: 100,
             },
+            reads(100),
         );
         assert!(result.is_ok());
 
@@ -397,8 +367,8 @@ mod tests {
                 hsync_pos: true,
                 vsync_pos: true,
                 is_hdmi: false,
-                max_iters_active_wait: 10,
             },
+            reads(10),
         )
         .unwrap();
 
@@ -414,7 +384,6 @@ mod tests {
         let core = stateful_zero();
         let hd = stateful_zero();
 
-        let max = 5u32;
         let result = post_crtc_enable(
             &core,
             &hd,
@@ -423,13 +392,10 @@ mod tests {
                 hsync_pos: true,
                 vsync_pos: true,
                 is_hdmi: true,
-                max_iters_active_wait: max,
             },
+            reads(3),
         );
-        assert_eq!(
-            result,
-            Err(HdmiError::TimeoutWaitingForHdmiActive { iters: max })
-        );
+        assert_eq!(result, Err(HdmiError::TimeoutWaitingForHdmiActive));
     }
 
     #[test]
@@ -448,8 +414,8 @@ mod tests {
                 hsync_pos: true,
                 vsync_pos: true,
                 is_hdmi: true,
-                max_iters_active_wait: 1,
             },
+            reads(1),
         );
         assert!(
             result.is_ok(),
@@ -464,7 +430,6 @@ mod tests {
         let core = stateful_with(SCHEDULER_CONTROL, scheduler_control::HDMI_ACTIVE);
         let hd = stateful_zero();
 
-        let max = 3u32;
         let result = post_crtc_enable(
             &core,
             &hd,
@@ -473,13 +438,10 @@ mod tests {
                 hsync_pos: true,
                 vsync_pos: true,
                 is_hdmi: false,
-                max_iters_active_wait: max,
             },
+            reads(3),
         );
-        assert_eq!(
-            result,
-            Err(HdmiError::TimeoutWaitingForHdmiInactive { iters: max })
-        );
+        assert_eq!(result, Err(HdmiError::TimeoutWaitingForHdmiInactive));
     }
 
     #[test]
@@ -498,8 +460,8 @@ mod tests {
                 hsync_pos: true,
                 vsync_pos: true,
                 is_hdmi: true,
-                max_iters_active_wait: 10,
             },
+            reads(10),
         )
         .unwrap();
 
@@ -539,8 +501,8 @@ mod tests {
                 hsync_pos: true,
                 vsync_pos: false, // negative vsync
                 is_hdmi: true,
-                max_iters_active_wait: 10,
             },
+            reads(10),
         )
         .unwrap();
 

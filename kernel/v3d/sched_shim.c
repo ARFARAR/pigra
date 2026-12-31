@@ -557,14 +557,15 @@ static struct dma_fence *pigra_v3d_run_job(struct drm_sched_job *sched_job)
 	dma_fence_put(job->irq_fence);
 	job->irq_fence = dma_fence_get(fence);
 
-	/* v3d_job_start_stats, before the register writes */
-	pigra_v3d_job_start_stats(job->fs, q);
 	/* published before the kick: the IRQ can fire right after it */
 	pigra_v3d_slot_publish(q, fence, job);
+	/* starts the job's stats (pigra_v3d_job_start_run_stats) before its
+	 * register writes
+	 */
 	ret = pigra_v3d_rs_run(q, job->rs, job);
 	if (ret) {
 		taken = pigra_v3d_slot_take(q, fence);
-		/* closes the interval the start above opened, without counting the
+		/* closes the interval the run may have opened, without counting the
 		 * run: it never reached the hardware, and upstream counts only jobs
 		 * that completed (v3d_drv.c:230-231)
 		 */
@@ -1418,6 +1419,11 @@ struct dma_fence *pigra_v3d_job_done_fence(struct pigra_v3d_job *job)
 {
 	/* upstream's job->base.done_fence (v3d_submit.c:393) */
 	return &job->base.s_fence->finished;
+}
+
+void pigra_v3d_job_start_run_stats(struct pigra_v3d_job *job)
+{
+	pigra_v3d_job_start_stats(job->fs, job->queue);
 }
 
 int pigra_v3d_sched_bin_overflow(void *ctx)

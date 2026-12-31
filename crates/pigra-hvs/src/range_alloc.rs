@@ -42,9 +42,7 @@
 //! `no_std`, no `alloc`. The kernel module mounts this file as edition 2021, so it uses no
 //! let-chains.
 
-use core::cell::UnsafeCell;
 use core::num::NonZeroU16;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Lowest handle id `ida_alloc_range` hands out (vc4_plane.c:1132-1134, :1221-1223:
 /// `ida_alloc_range(…, 1, VC4_NUM_*_HANDLES, …)`); 0 = no handle.
@@ -152,8 +150,7 @@ const EMPTY_SLOT: Slot = Slot {
     refs: 0,
 };
 
-/// Unlocked allocator state machine. Wrap it in a [`SpinCell`] (see
-/// [`RangeAllocator`]) for shared use.
+/// Unlocked allocator state machine: the caller holds its lock around every call.
 pub struct RangeCore<const HANDLES: usize, const HOLES: usize> {
     /// Address-sorted, coalesced; the `n_holes` prefix is live.
     holes: [Hole; HOLES],
@@ -428,45 +425,6 @@ impl<const HANDLES: usize, const HOLES: usize> RangeCore<HANDLES, HOLES> {
         n
     }
 }
-
-/// Spin-guarded cell (`AtomicBool` + `UnsafeCell`), so that an allocator can live in a `static`.
-pub struct SpinCell<T> {
-    inner: UnsafeCell<T>,
-    lock: AtomicBool,
-}
-
-// SAFETY: every access to `inner` goes through `with`, which holds `lock`.
-unsafe impl<T: Send> Sync for SpinCell<T> {}
-
-impl<T> SpinCell<T> {
-    pub const fn new(v: T) -> Self {
-        Self {
-            inner: UnsafeCell::new(v),
-            lock: AtomicBool::new(false),
-        }
-    }
-
-    /// Run `f` with exclusive access.
-    #[inline]
-    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        while self
-            .lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        // SAFETY: lock acquired; sole accessor until the release below.
-        let r = f(unsafe { &mut *self.inner.get() });
-        self.lock.store(false, Ordering::Release);
-        r
-    }
-}
-
-/// Shareable allocator: `static X: RangeAllocator<H, HO> =
-/// SpinCell::new(RangeCore::new(&SEED));`, used as `X.with(|a| a.alloc(n))`.
-pub type RangeAllocator<const HANDLES: usize, const HOLES: usize> =
-    SpinCell<RangeCore<HANDLES, HOLES>>;
 
 #[cfg(test)]
 mod tests {
@@ -986,15 +944,5 @@ mod tests {
         }
         assert!(live(&a).is_empty());
         assert_eq!(holes_of(&a), UPM_SEED, "pool fully recovered");
-    }
-
-    #[test]
-    fn spin_cell_allocator_in_a_static() {
-        static A: RangeAllocator<32, 34> = SpinCell::new(RangeCore::new(&UPM_SEED));
-        let h = A.with(|a| a.alloc(121)).unwrap();
-        assert_eq!(A.with(|a| a.snapshot(h.raw())).unwrap().start, 0);
-        A.with(|a| a.put(h)).unwrap();
-        A.with(|a| a.reset());
-        assert_eq!(A.with(|a| holes_of(a)), UPM_SEED);
     }
 }

@@ -6,7 +6,8 @@
 //! (`kernel/v3d/drm.rs` `cl_bin_arm`, `cl_render_arm`), over a `RecordingBank`.
 //! The trace of the bin starts with `pigra_drm::overflow::clear_bin_overflow`: the
 //! driver writes `BPOS = 0` under the lock of the BIN slot when it publishes the
-//! job (`kernel/v3d/sched_shim.c` `pigra_v3d_slot_publish`), before the arm.
+//! job (`kernel/v3d/sched_shim.c` `pigra_v3d_slot_publish`), before the arm. Both
+//! callbacks call `pigra_drm::cache::invalidate` before the arm.
 //!
 //! C side: `pigra_cref_v3d_{bin,render}_job_run_writes`, the MMIO writes of
 //! `v3d_bin_job_run` and `v3d_render_job_run` (Linux 7.4 v3d_sched.c:176-286).
@@ -21,6 +22,7 @@ use std::io::Write;
 use pigra_cref::{
     PigraCrefMmioWrite, pigra_cref_v3d_bin_job_run_writes, pigra_cref_v3d_render_job_run_writes,
 };
+use pigra_drm::cache::invalidate;
 use pigra_drm::overflow::clear_bin_overflow;
 use pigra_drm::submit::{SubmitCl, submit_cl_arm_bin, submit_cl_arm_render};
 use pigra_test_bank::RecordingBank;
@@ -127,6 +129,7 @@ fn diff(phase: Phase, rust: &[(usize, u32)], upstream: &[(usize, u32)]) -> Vec<D
 fn live_discrepancies(job: &SubmitCl) -> Vec<Discrepancy> {
     let bin_bank = RecordingBank::new();
     clear_bin_overflow(&bin_bank);
+    invalidate(&bin_bank);
     submit_cl_arm_bin(&bin_bank, V3D_VER_71, job);
     let bin_c = cref(|out, cap| unsafe {
         pigra_cref_v3d_bin_job_run_writes(
@@ -141,6 +144,7 @@ fn live_discrepancies(job: &SubmitCl) -> Vec<Discrepancy> {
     });
 
     let render_bank = RecordingBank::new();
+    invalidate(&render_bank);
     submit_cl_arm_render(&render_bank, V3D_VER_71, job);
     let render_c = cref(|out, cap| unsafe {
         pigra_cref_v3d_render_job_run_writes(out, cap, job.rcl_start, job.rcl_end)

@@ -35,20 +35,24 @@ pub fn enable_video<H: MmioBank>(bank: &H) {
 
 /// Clears VIDEN and waits until it reads back as clear.
 ///
-/// Mirrors vc4_crtc.c:531-534.
+/// Mirrors vc4_crtc.c:531-534. `wait` is upstream's `wait_for(cond, 1)` (:533): the caller's,
+/// because this crate has no clock. It calls the condition until that is true or the time is up
+/// and returns whether it was true.
 ///
 /// # Errors
 ///
-/// `TimeoutWaitingForViden` if VIDEN is still set after `max_iters` reads.
-pub fn disable<H: MmioBank>(bank: &H, max_iters: u32) -> Result<(), PvError> {
+/// `TimeoutWaitingForViden` if VIDEN is still set when `wait` gives up.
+pub fn disable<H: MmioBank>(
+    bank: &H,
+    wait: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+) -> Result<(), PvError> {
     let vctl = bank.read32(PV_V_CONTROL) & !v_control::VIDEN;
     bank.write32(PV_V_CONTROL, vctl);
-    for _ in 0..max_iters {
-        if bank.read32(PV_V_CONTROL) & v_control::VIDEN == 0 {
-            return Ok(());
-        }
+    if wait(&mut || bank.read32(PV_V_CONTROL) & v_control::VIDEN == 0) {
+        Ok(())
+    } else {
+        Err(PvError::TimeoutWaitingForViden)
     }
-    Err(PvError::TimeoutWaitingForViden { iters: max_iters })
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -63,6 +67,11 @@ mod tests {
 
     use crate::error::PvError;
     use crate::runtime::{disable, enable_output, enable_video};
+
+    /// A `wait` that tests the condition at most `n` times.
+    fn reads(n: u32) -> impl Fn(&mut dyn FnMut() -> bool) -> bool {
+        move |cond| (0..n).any(|_| cond())
+    }
 
     /// A bank with some bits set in both registers, but not the enable bits.
     fn seeded_bank() -> (StatefulBank, u32, u32) {
@@ -147,12 +156,12 @@ mod tests {
                 0
             }
         });
-        let result = disable(&bank, 10);
+        let result = disable(&bank, reads(10));
         assert_eq!(result, Ok(()));
     }
 
     #[test]
-    fn disable_succeeds_with_max_iters_1() {
+    fn disable_succeeds_on_the_first_read() {
         let bank = StatefulBank::new(HashMap::new(), |_, offset, _, idx| {
             if offset == PV_V_CONTROL && idx == 0 {
                 v_control::VIDEN
@@ -160,7 +169,7 @@ mod tests {
                 0
             }
         });
-        let result = disable(&bank, 1);
+        let result = disable(&bank, reads(1));
         assert_eq!(result, Ok(()));
     }
 
@@ -175,16 +184,16 @@ mod tests {
                 0
             }
         });
-        let result = disable(&bank, 5);
+        let result = disable(&bank, reads(5));
         assert_eq!(
             result,
-            Err(PvError::TimeoutWaitingForViden { iters: 5 }),
-            "must return TimeoutWaitingForViden with the budget passed in"
+            Err(PvError::TimeoutWaitingForViden),
+            "must return TimeoutWaitingForViden when the wait gives up"
         );
     }
 
     #[test]
-    fn disable_max_iters_zero_is_immediate_timeout() {
+    fn disable_without_a_read_is_a_timeout() {
         let bank = StatefulBank::new(HashMap::new(), |_, offset, _, _idx| {
             if offset == PV_V_CONTROL {
                 v_control::VIDEN
@@ -192,8 +201,8 @@ mod tests {
                 0
             }
         });
-        let result = disable(&bank, 0);
-        assert_eq!(result, Err(PvError::TimeoutWaitingForViden { iters: 0 }));
+        let result = disable(&bank, reads(0));
+        assert_eq!(result, Err(PvError::TimeoutWaitingForViden));
     }
 
     #[test]
@@ -203,7 +212,7 @@ mod tests {
         state.insert(PV_V_CONTROL, pre_vctl);
         let bank = StatefulBank::new(state, |_s, _off, cur, _idx| cur);
         // Times out without a poll; only the write is of interest.
-        let _ = disable(&bank, 0);
+        let _ = disable(&bank, reads(0));
         let writes = bank.writes.borrow();
         assert_eq!(
             writes.len(),

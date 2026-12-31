@@ -6,14 +6,10 @@
 //! (the HUB bank) on 7.1+ silicon; earlier V3D exposed a per-core copy at
 //! 0x00800/0x00804 via `V3D_CORE_*`. We only mirror the 7.1+ branch.
 //!
-//! Polling uses `pigra_drm::util::poll_clear` with a finite `max_iters`
-//! budget instead of upstream's `wait_for(..., 100)` millisecond spin; that
-//! mapping is the same as `pigra_drm::cache` and the SMS helpers. Upstream
-//! only `DRM_ERROR`s on timeout; the mirror returns `GmpError` and lets the
-//! caller decide whether to log-and-continue or propagate.
+//! Upstream only `DRM_ERROR`s on timeout; the mirror returns `GmpError` and
+//! lets the caller decide whether to log-and-continue or propagate.
 
 use super::error::GmpError;
-use super::util::poll_clear;
 use crate::pigra_asm::MmioBank;
 use crate::pigra_regs::hub::gmp;
 
@@ -25,20 +21,21 @@ use crate::pigra_regs::hub::gmp;
 /// `MmioBank` and not a per-core one: with a core bank the poll would read an
 /// unrelated register (a bug upstream fixed in 7.2).
 ///
-/// `max_iters` bounds the poll loop; upstream uses 100 ms. On exhaustion,
-/// returns `Err(GmpError::IdleTimeout)`. Upstream's suspend path
+/// `wait_for` is upstream's `wait_for(COND, 100)` (:45-48, `super::wait`). When
+/// it gives up, returns `Err(GmpError::IdleTimeout)`. Upstream's suspend path
 /// (v3d_power.c:60) discards this error and continues; our
 /// runtime_suspend does the same, mirroring the same semantics with
 /// explicit surfacing.
-pub fn idle_axi<H: MmioBank>(hub_bank: &H, max_iters: u32) -> Result<(), GmpError> {
+pub fn idle_axi<H: MmioBank>(
+    hub_bank: &H,
+    mut wait_for: impl FnMut(&mut dyn FnMut() -> bool) -> bool,
+) -> Result<(), GmpError> {
     hub_bank.write32(gmp::V3D_GMP_CFG, gmp::V3D_GMP_CFG_STOP_REQ);
-    poll_clear(
-        hub_bank,
-        gmp::V3D_GMP_STATUS,
-        gmp::V3D_GMP_IDLE_MASK,
-        max_iters,
-    )
-    .map_err(|_| GmpError::IdleTimeout)
+    if wait_for(&mut || hub_bank.read32(gmp::V3D_GMP_STATUS) & gmp::V3D_GMP_IDLE_MASK == 0) {
+        Ok(())
+    } else {
+        Err(GmpError::IdleTimeout)
+    }
 }
 
 /// Mirror of `v3d_power_suspend`'s "stay active" unwind (v3d_power.c:65-67):
@@ -61,7 +58,7 @@ mod tests {
 
     use crate::error::GmpError;
     use crate::pigra_regs::hub::gmp;
-    use pigra_test_bank::{RecordingBank, StatefulBank};
+    use pigra_test_bank::{RecordingBank, StatefulBank, looks};
 
     use super::{clear_stop_req, idle_axi};
 
@@ -88,7 +85,7 @@ mod tests {
             }
         });
 
-        assert_eq!(idle_axi(&bank, 16), Ok(()));
+        assert_eq!(idle_axi(&bank, looks(16)), Ok(()));
         let writes = bank.writes.borrow();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0], (gmp::V3D_GMP_CFG, gmp::V3D_GMP_CFG_STOP_REQ));
@@ -105,7 +102,7 @@ mod tests {
             }
         });
 
-        assert_eq!(idle_axi(&bank, 4), Err(GmpError::IdleTimeout));
+        assert_eq!(idle_axi(&bank, looks(4)), Err(GmpError::IdleTimeout));
     }
 
     /// Unwind: read-modify-write clears just `STOP_REQ` and preserves the

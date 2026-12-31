@@ -7,24 +7,28 @@ use crate::pigra_regs::sms;
 
 /// Mirror of `v3d_reset_sms`. Writes `STATE = RESET_REQUEST` into REE_CS, then
 /// polls REE_CS until the state field leaves both transient values
-/// (`ISOLATING_FOR_RESET`, `RESETTING`). `max_iters` bounds the poll loop.
+/// (`ISOLATING_FOR_RESET`, `RESETTING`). `wait_for` is upstream's
+/// `wait_for(COND, 100)` (:121-124, `super::wait`).
 ///
 /// On Pi 5 (V3D 7.1) the C driver issues this unconditionally before
 /// `v3d_reset_v3d`; on V3D < 71 the C driver short-circuits to a no-op, which
 /// callers replicate by simply not calling this function.
-pub fn reset<S: MmioBank>(sms_bank: &S, max_iters: u32) -> Result<(), SmsError> {
+pub fn reset<S: MmioBank>(
+    sms_bank: &S,
+    mut wait_for: impl FnMut(&mut dyn FnMut() -> bool) -> bool,
+) -> Result<(), SmsError> {
     let cmd = sms::state::RESET_REQUEST << sms::cs::STATE_SHIFT;
     sms_bank.write32(sms::V3D_SMS_REE_CS, cmd);
 
-    for _ in 0..max_iters {
+    if wait_for(&mut || {
         let val = sms_bank.read32(sms::V3D_SMS_REE_CS);
         let state = (val & sms::cs::STATE_MASK) >> sms::cs::STATE_SHIFT;
-        if state != sms::state::ISOLATING_FOR_RESET && state != sms::state::RESETTING {
-            return Ok(());
-        }
-        core::hint::spin_loop();
+        state != sms::state::ISOLATING_FOR_RESET && state != sms::state::RESETTING
+    }) {
+        Ok(())
+    } else {
+        Err(SmsError::ResetStuckInTransient)
     }
-    Err(SmsError::ResetStuckInTransient)
 }
 
 #[cfg(test)]
@@ -33,7 +37,7 @@ mod tests {
     use super::*;
     use crate::error::SmsError;
     use crate::pigra_regs::sms;
-    use pigra_test_bank::StatefulBank;
+    use pigra_test_bank::{StatefulBank, looks};
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -57,7 +61,7 @@ mod tests {
             }
         });
 
-        let result = reset(&bank, 16);
+        let result = reset(&bank, looks(16));
         assert_eq!(result, Ok(()));
 
         let writes = bank.writes.borrow();
@@ -92,12 +96,12 @@ mod tests {
             }
         });
 
-        let result = reset(&bank, 16);
+        let result = reset(&bank, looks(16));
         assert_eq!(result, Ok(()));
         assert!(read_count.get() >= 2);
     }
 
-    /// Timeout: state stays RESETTING for all max_iters iterations.
+    /// Timeout: state stays RESETTING at every look.
     #[test]
     fn reset_timeout() {
         let read_count = Rc::new(Cell::new(0u32));
@@ -111,7 +115,7 @@ mod tests {
             }
         });
 
-        let result = reset(&bank, 4);
+        let result = reset(&bank, looks(4));
         assert_eq!(result, Err(SmsError::ResetStuckInTransient));
         assert!(read_count.get() >= 4);
     }
@@ -130,7 +134,7 @@ mod tests {
             }
         });
 
-        let result = reset(&bank, 16);
+        let result = reset(&bank, looks(16));
         assert_eq!(result, Ok(()));
         assert_eq!(read_count.get(), 1);
     }

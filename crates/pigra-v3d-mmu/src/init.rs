@@ -28,7 +28,7 @@ const MMU_CTL_INIT: u32 = ctl::ENABLE
 ///
 /// `pt_paddr` is the physical address of the 4 MiB page-table buffer.
 /// `scratch_paddr` is the physical address of a 4 KiB scratch page.
-/// `max_iters` is the polling cap passed to `flush::flush_all`.
+/// `wait_for` is the wait passed to `flush::flush_all`.
 ///
 /// Mirrors the exact write sequence of `v3d_mmu_set_page_table` (7.2 v3d_mmu.c:86-101):
 ///   write PT_PA_BASE, write CTL, write ILLEGAL_ADDR, enable MMUC, flush.
@@ -36,7 +36,7 @@ pub fn set_page_table<B: MmioBank>(
     hub_bank: &B,
     pt_paddr: u64,
     scratch_paddr: u64,
-    max_iters: u32,
+    wait_for: impl FnMut(&mut dyn FnMut() -> bool) -> bool,
 ) -> Result<(), MmuError> {
     // 7.2 v3d_mmu.c:86.
     hub_bank.write32(V3D_MMU_PT_PA_BASE, (pt_paddr >> V3D_MMU_PAGE_SHIFT) as u32);
@@ -50,13 +50,13 @@ pub fn set_page_table<B: MmioBank>(
     // Upstream 7.2 v3d_mmu.c:99: write MMUC_CONTROL=ENABLE before the flush (:101).
     hub_bank.write32(V3D_MMUC_CONTROL, muc::ENABLE);
 
-    flush::flush_all(hub_bank, max_iters)
+    flush::flush_all(hub_bank, wait_for)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pigra_test_bank::StatefulBank;
+    use pigra_test_bank::{StatefulBank, looks};
     use std::collections::HashMap;
 
     #[test]
@@ -65,7 +65,7 @@ mod tests {
         // the MMU_CTL_INIT we just wrote, then ORs with TLB_CLEAR. With a
         // dummy RecordingBank that would resolve to 0 | TLB_CLEAR (wrong).
         let bank = StatefulBank::new(HashMap::new(), |_, _, v, _| v);
-        set_page_table(&bank, 0x1_0000_0000, 0x2000, 100).unwrap();
+        set_page_table(&bank, 0x1_0000_0000, 0x2000, looks(1)).unwrap();
 
         let writes = bank.writes.borrow();
         // 1. PT_PA_BASE = pt_paddr >> PAGE_SHIFT = 0x1_0000_0000 >> 12 = 0x100000

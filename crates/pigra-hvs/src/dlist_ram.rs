@@ -326,9 +326,9 @@ impl DlistEntry {
     /// [`retire_target_frame_count`]`(frcnt_now)` (:1183-1184), where
     /// `frcnt_now` is this entry's channel's FRCNT read at retire time.
     ///
-    /// Upstream also clears and enables the channel's EOF interrupt here (:1190-1191) to drive its
-    /// sweep worker. This driver sweeps at the next allocation (deviation DEV-95), so retiring
-    /// writes no register.
+    /// Upstream also clears and enables the channel's EOF interrupt here (:1190-1191) to start its
+    /// sweep worker. Here that interrupt is already on (deviation DEV-16), so retiring writes no
+    /// register.
     #[must_use]
     pub fn retire(self, frcnt_now: u8) -> Retired {
         if !self.programmed {

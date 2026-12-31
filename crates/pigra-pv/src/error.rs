@@ -4,8 +4,8 @@
 /// Errors of the pixelvalve operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PvError {
-    /// `runtime::disable`: VIDEN was still set after `iters` reads.
-    TimeoutWaitingForViden { iters: u32 },
+    /// `runtime::disable`: VIDEN was still set when the wait ended.
+    TimeoutWaitingForViden,
     /// `pixel_rep` is neither 1 nor 2.
     PixelRepInvalid { pixel_rep: u8 },
     /// `total < sync_end`, `sync_end < sync_start` or `sync_start < display`,

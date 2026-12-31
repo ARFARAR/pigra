@@ -69,6 +69,9 @@ unsafe extern "C" {
     /// `pigra-hdmi`, the HDMI devices' runtime-PM owner.
     fn pigra_drm_hdmi_driver_register() -> core::ffi::c_int;
     fn pigra_drm_hdmi_driver_unregister();
+    /// drivers/video/nomodeset.c, what `drm_firmware_drivers_only`
+    /// (include/drm/drm_drv.h) returns: `nomodeset` was given.
+    fn video_firmware_drivers_only() -> bool;
     /// The `verbose` module parameter (`modeset_shim.c`), read by
     /// `verbose::enabled`.
     #[link_name = "pigra_drm_verbose"]
@@ -118,6 +121,16 @@ impl Drop for HdmiAudioDriver {
     }
 }
 
+/// The first step of `vc4_drm_register` (vc4_drv.c:551-552): with `nomodeset` on the
+/// command line nothing registers, and the module does not load.
+fn refuse_nomodeset() -> Result {
+    // SAFETY: no arguments; reads a flag set while the command line was parsed.
+    if unsafe { video_firmware_drivers_only() } {
+        return Err(kernel::error::code::ENODEV);
+    }
+    Ok(())
+}
+
 /// `kernel::module_platform_driver!` (rust/kernel/platform.rs:156-159,
 /// driver.rs:264-292) plus the audio and HDMI drivers. Fields drop in
 /// declaration order: `_driver` first, since every unbind removes its audio
@@ -137,7 +150,10 @@ struct DriverModule {
 impl kernel::InPlaceModule for DriverModule {
     fn init(module: &'static kernel::ThisModule) -> impl PinInit<Self, Error> {
         try_pin_init!(Self {
-            _hdmi_pm: HdmiPmDriver::register()?,
+            _hdmi_pm: {
+                refuse_nomodeset()?;
+                HdmiPmDriver::register()?
+            },
             _hdmi_audio: HdmiAudioDriver::register()?,
             _driver <- kernel::driver::Registration::new(
                 <Self as kernel::ModuleMetadata>::NAME,

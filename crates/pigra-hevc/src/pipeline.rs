@@ -54,9 +54,10 @@ pub enum JobPhase {
     /// `CheckP1` succeeded. Phase 2 can start when the job is the head.
     P1Done,
     /// Phase 1 failed: `CheckP1` reported an error, a buffer could not be
-    /// reallocated or has been too often, or Phase 1 could not be started. The
-    /// job is completed with an error when it is the head. A PU or Coeff buffer
-    /// that is too small is not an error in itself (`on_p1_exhausted`).
+    /// reallocated or has been too often, or Phase 1 could not be started; or
+    /// the frame was refused before Phase 1 ([`on_refused`]). The job is
+    /// completed with an error when it is the head. A PU or Coeff buffer that
+    /// is too small is not an error in itself (`on_p1_exhausted`).
     P1Errored,
     /// Phase 2 is running; the ACTIVE2 interrupt ends it. Only the head.
     AwaitingP2,
@@ -262,6 +263,30 @@ pub fn on_active2(phases: &[JobPhase]) -> ActionList {
         }
     }
     out
+}
+
+/// What the m2m worker does with a frame it has to refuse, see [`on_refused`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// Return both buffers with an error and complete the request now.
+    CompleteNow,
+    /// Add the frame to the queue in [`JobPhase::P1Errored`];
+    /// `PopCompleteError` completes it when the older frames are gone.
+    Queue,
+}
+
+/// A frame cannot be decoded, and `queued` jobs are in front of it.
+///
+/// Upstream sends such a frame (`HEVC_D_DECODE_ERROR_DONE`,
+/// hevc_d_h265.c:1987-1990) through the claim queues like any other
+/// (:2392-2408), with the `phase1_err_claimed` and `phase2_err_claimed`
+/// callbacks (:2239-2242, :2094-2097), so it completes after every older frame.
+pub fn on_refused(queued: usize) -> Refusal {
+    if queued == 0 {
+        Refusal::CompleteNow
+    } else {
+        Refusal::Queue
+    }
 }
 
 /// After a pop: `IssueDeferredFinish` for the last job, so that the m2m core
@@ -1272,5 +1297,265 @@ mod tests {
         // Fourth push must be refused.
         assert!(!s.prepare());
         assert_eq!(s.queue.len(), MAX_DEPTH);
+    }
+
+    // ─── refused frames ───────────────────────────────────────────────
+
+    /// The kernel module's queue with the m2m core above it: refused frames,
+    /// the job after a full queue, and `job_finish`, which lets the core run
+    /// the next `device_run`.
+    struct RefusalSim {
+        queue: Vec<RefusalJob>,
+        next_id: usize,
+        /// The m2m core may call `device_run`: the last job's finish came.
+        may_run: bool,
+        /// Per job, in push order: finishes, OUTPUT and CAPTURE completions.
+        finishes: Vec<u32>,
+        src_done: Vec<u32>,
+        dst_done: Vec<u32>,
+        /// Jobs in the order their CAPTURE buffer came back.
+        completed: Vec<usize>,
+        refused_behind_a_frame: u32,
+        longest: usize,
+    }
+
+    #[derive(Copy, Clone)]
+    struct RefusalJob {
+        id: usize,
+        phase: JobPhase,
+        finish_deferred: bool,
+        src_returned: bool,
+    }
+
+    impl RefusalSim {
+        fn new() -> Self {
+            Self {
+                queue: Vec::new(),
+                next_id: 0,
+                may_run: true,
+                finishes: Vec::new(),
+                src_done: Vec::new(),
+                dst_done: Vec::new(),
+                completed: Vec::new(),
+                refused_behind_a_frame: 0,
+                longest: 0,
+            }
+        }
+
+        /// `snapshot_phases`: the first `MAX_DEPTH` jobs only.
+        fn phases(&self) -> Vec<JobPhase> {
+            self.queue.iter().take(MAX_DEPTH).map(|j| j.phase).collect()
+        }
+
+        fn finish(&mut self, id: usize) {
+            self.finishes[id] += 1;
+            assert_eq!(self.finishes[id], 1, "second job_finish of {id}");
+            assert_eq!(id + 1, self.next_id, "finish of a job that is not running");
+            self.may_run = true;
+        }
+
+        fn complete(&mut self, id: usize, src_returned: bool) {
+            if !src_returned {
+                self.src_done[id] += 1;
+            }
+            self.dst_done[id] += 1;
+            assert_eq!(self.completed.len(), id, "frame {id} overtook an older one");
+            self.completed.push(id);
+        }
+
+        /// A popped job: its buffers, then its finish if nothing issued it.
+        fn retire(&mut self, j: RefusalJob) {
+            self.complete(j.id, j.src_returned);
+            if self.finishes[j.id] == 0 {
+                self.finish(j.id);
+            }
+        }
+
+        fn device_run(&mut self, refused: bool) {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.finishes.push(0);
+            self.src_done.push(0);
+            self.dst_done.push(0);
+            self.may_run = false;
+            if refused {
+                self.refused_behind_a_frame += u32::from(!self.queue.is_empty());
+                if on_refused(self.queue.len()) == Refusal::CompleteNow {
+                    self.complete(id, false);
+                    self.finish(id);
+                    return;
+                }
+            }
+            self.queue.push(RefusalJob {
+                id,
+                phase: if refused {
+                    JobPhase::P1Errored
+                } else {
+                    JobPhase::Prepared
+                },
+                finish_deferred: false,
+                src_returned: false,
+            });
+            self.longest = self.longest.max(self.queue.len());
+            let at = self.queue.len() - 1;
+            if !refused
+                && promote(&self.phases())
+                    .as_slice()
+                    .contains(&Action::ArmP1(at as u8))
+            {
+                self.queue[at].phase = JobPhase::AwaitingP1;
+            }
+            if self.queue.len() < MAX_DEPTH {
+                self.finish(id);
+            } else {
+                self.queue[at].finish_deferred = true;
+            }
+        }
+
+        fn apply(&mut self, actions: &ActionList, realloc_ok: bool) {
+            assert!(!actions.overflowed());
+            for a in actions.as_slice() {
+                match *a {
+                    Action::CheckP1(_) | Action::RearmWatchdog => {}
+                    Action::SrcDone(i) => {
+                        let j = &mut self.queue[i as usize];
+                        j.src_returned = true;
+                        self.src_done[j.id] += 1;
+                    }
+                    Action::ArmP2Head => self.queue[0].phase = JobPhase::AwaitingP2,
+                    Action::ArmP1(i) => self.queue[i as usize].phase = JobPhase::AwaitingP1,
+                    Action::PopCompleteDone => {
+                        let j = self.queue.remove(0);
+                        assert_eq!(j.phase, JobPhase::AwaitingP2);
+                        self.retire(j);
+                    }
+                    Action::PopCompleteError => {
+                        let j = self.queue.remove(0);
+                        assert_eq!(j.phase, JobPhase::P1Errored);
+                        self.retire(j);
+                    }
+                    Action::IssueDeferredFinish(i) => {
+                        let j = &mut self.queue[i as usize];
+                        if core::mem::take(&mut j.finish_deferred) {
+                            let id = j.id;
+                            self.finish(id);
+                        }
+                    }
+                    Action::ReallocRerunP1(i) => {
+                        if !realloc_ok {
+                            self.queue[i as usize].phase = JobPhase::P1Errored;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// `fixed_point_promote`, which gives up after `MAX_DEPTH` passes.
+        fn settle(&mut self) {
+            for _ in 0..MAX_DEPTH {
+                let out = promote(&self.phases());
+                self.apply(&out, true);
+            }
+            let ph = self.phases();
+            assert!(promote(&ph).is_empty(), "work left after the event: {ph:?}");
+        }
+
+        fn active1(&mut self, result: u32) {
+            let Some(i) = find_awaiting_p1(&self.phases()) else {
+                return;
+            };
+            let follow = match result {
+                0 => {
+                    self.queue[i].phase = JobPhase::P1Errored;
+                    on_p1_err(&self.phases(), i)
+                }
+                1 | 2 => on_p1_exhausted(&self.phases(), i),
+                _ => {
+                    self.queue[i].phase = JobPhase::P1Done;
+                    on_p1_ok(&self.phases(), i)
+                }
+            };
+            self.apply(&follow, result == 1);
+            self.settle();
+        }
+
+        fn active2(&mut self) {
+            let out = on_active2(&self.phases());
+            self.apply(&out, true);
+            self.settle();
+        }
+
+        /// `pigra_hevc_rs_watchdog_expired`: every queued job, in order.
+        fn watchdog(&mut self) {
+            while !self.queue.is_empty() {
+                let j = self.queue.remove(0);
+                self.retire(j);
+            }
+        }
+
+        /// Between events a queue with jobs waits for an interrupt.
+        fn check(&self) {
+            let ph = self.phases();
+            assert!(self.queue.len() <= MAX_DEPTH + 1);
+            assert!(
+                ph.is_empty()
+                    || ph.contains(&JobPhase::AwaitingP1)
+                    || ph[0] == JobPhase::AwaitingP2,
+                "nothing will move the queue: {ph:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_frames_complete_in_order_and_once() {
+        const RUNS: u64 = 2_000;
+        const EVENTS: usize = 200;
+        let mut behind = 0;
+        let mut longest = 0;
+        for seed in 1..=RUNS {
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            // xorshift64
+            let mut roll = |n: u64| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng >> 32) % n
+            };
+            let mut s = RefusalSim::new();
+            for _ in 0..EVENTS {
+                match roll(16) {
+                    0..=5 if s.may_run => s.device_run(roll(3) == 0),
+                    6..=10 => s.active1(roll(8) as u32),
+                    11..=14 => s.active2(),
+                    15 if roll(8) == 0 => s.watchdog(),
+                    _ => {}
+                }
+                s.check();
+            }
+            // STREAMOFF: no new job; the interrupts still to come empty the
+            // queue.
+            for _ in 0..=2 * MAX_DEPTH {
+                s.active1(u32::MAX);
+                s.active2();
+            }
+            assert!(s.queue.is_empty(), "seed {seed}: jobs left");
+            assert_eq!(s.completed.len(), s.next_id);
+            for per_job in [&s.finishes, &s.src_done, &s.dst_done] {
+                assert!(per_job.iter().all(|&n| n == 1), "seed {seed}: {per_job:?}");
+            }
+            behind += s.refused_behind_a_frame;
+            longest = longest.max(s.longest);
+        }
+        // The runs contain the cases in question.
+        assert!(behind > 0);
+        assert_eq!(longest, MAX_DEPTH + 1);
+    }
+
+    #[test]
+    fn refused_frame_waits_only_behind_older_ones() {
+        assert_eq!(on_refused(0), Refusal::CompleteNow);
+        for queued in 1..=MAX_DEPTH + 1 {
+            assert_eq!(on_refused(queued), Refusal::Queue);
+        }
     }
 }

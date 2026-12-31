@@ -9,19 +9,19 @@ pub enum HdmiError {
     /// instead (deviation DEV-130).
     TmdsRateOutOfRange { rate: u64 },
 
-    /// Mode set: the FIFO recenter did not assert the DONE bit within the iteration budget.
+    /// Mode set: the FIFO recenter did not assert the DONE bit within the caller's wait.
     /// `WARN_ONCE` at vc4_hdmi.c:1478–1479.
-    TimeoutWaitingForRecenter { iters: u32 },
+    TimeoutWaitingForRecenter,
 
     /// Post-enable: `HDMI_ACTIVE` did not assert within
-    /// `max_iters_active_wait` iterations after setting `MODE_HDMI`.
+    /// the caller's wait after setting `MODE_HDMI`.
     /// Mirrors `wait_for(..., 1000)` at vc4_hdmi.c:1674–1677.
-    TimeoutWaitingForHdmiActive { iters: u32 },
+    TimeoutWaitingForHdmiActive,
 
     /// Post-enable: `HDMI_ACTIVE` did not de-assert within
-    /// `max_iters_active_wait` iterations after clearing `MODE_HDMI`.
+    /// the caller's wait after clearing `MODE_HDMI`.
     /// Mirrors `wait_for(!, 1000)` at vc4_hdmi.c:1685–1688.
-    TimeoutWaitingForHdmiInactive { iters: u32 },
+    TimeoutWaitingForHdmiInactive,
 
     /// Post-enable: after the `wait_for` succeeded, a re-read of
     /// `SCHEDULER_CONTROL` did not show `HDMI_ACTIVE` set. Mirrors
@@ -39,14 +39,14 @@ pub enum HdmiError {
     InfoframeTooLong { len: usize, max: usize },
 
     /// Infoframe: polled `RAM_PACKET_STATUS` but the per-packet
-    /// bit never went low within `max_iters` iterations after clearing it in
+    /// bit never went low within the caller's wait after clearing it in
     /// `RAM_PACKET_CONFIG`. Mirrors `wait_for(!..., 100)` at vc4_hdmi.c:628–629.
-    TimeoutWaitingForPacketStop { iters: u32 },
+    TimeoutWaitingForPacketStop,
 
     /// Infoframe: polled `RAM_PACKET_STATUS` but the per-packet
-    /// bit never went high within `max_iters` iterations after setting it in
+    /// bit never went high within the caller's wait after setting it in
     /// `RAM_PACKET_CONFIG`. Mirrors `wait_for(..., 100)` at vc4_hdmi.c:732–733.
-    TimeoutWaitingForPacketStart { iters: u32 },
+    TimeoutWaitingForPacketStart,
 
     /// Connector state: `conn_state->hdmi.output_bpc` is not one of the depths
     /// `vc5_hdmi_set_timings` encodes (8/10/12, vc4_hdmi.c:1391-1402). Unreachable while the

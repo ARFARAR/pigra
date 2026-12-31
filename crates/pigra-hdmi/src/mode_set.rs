@@ -280,18 +280,20 @@ pub fn set_timings<C: MmioBank, D: MmioBank>(hdmi_core: &C, dvp: &D, inputs: &Ti
 ///
 /// Mirrors `vc4_hdmi_recenter_fifo` (vc4_hdmi.c:1442–1482). Performs two
 /// double-pulse sequences on `FIFO_CTL` (clear RECENTER, then set RECENTER),
-/// then polls `FIFO_CTL & RECENTER_DONE` up to `max_iters`.
+/// then waits for `FIFO_CTL & RECENTER_DONE`.
 ///
 /// `settle` runs once, between the two pulse pairs, where the C sleeps
 /// `usleep_range(1000, 1100)` (vc4_hdmi.c:1465). A sleep needs a kernel primitive this `no_std`
 /// crate does not have, so the caller supplies it.
 ///
-/// Returns `Err(TimeoutWaitingForRecenter)` if the DONE bit is not observed
-/// within `max_iters` reads.
+/// `wait` is upstream's `wait_for(cond, 1)` (:1476), the caller's for the same reason: it calls
+/// the condition until that is true or the time is up and returns whether it was true.
+///
+/// Returns `Err(TimeoutWaitingForRecenter)` if the DONE bit is not set when `wait` gives up.
 pub fn recenter_fifo<C: MmioBank, W: FnOnce()>(
     hdmi_core: &C,
     settle: W,
-    max_iters: u32,
+    wait: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
 ) -> Result<(), HdmiError> {
     // Read current FIFO_CTL and mask to valid-write bits (vc4_hdmi.c:1455–1456)
     let drift = hdmi_core.read32(FIFO_CTL) & fifo_ctl::VALID_WRITE_MASK;
@@ -307,13 +309,12 @@ pub fn recenter_fifo<C: MmioBank, W: FnOnce()>(
     hdmi_core.write32(FIFO_CTL, drift & !fifo_ctl::RECENTER);
     hdmi_core.write32(FIFO_CTL, drift | fifo_ctl::RECENTER);
 
-    // Poll RECENTER_DONE (vc4_hdmi.c:1476–1477)
-    for _ in 0..max_iters {
-        if hdmi_core.read32(FIFO_CTL) & fifo_ctl::RECENTER_DONE != 0 {
-            return Ok(());
-        }
+    // Wait for RECENTER_DONE (vc4_hdmi.c:1476–1477)
+    if wait(&mut || hdmi_core.read32(FIFO_CTL) & fifo_ctl::RECENTER_DONE != 0) {
+        Ok(())
+    } else {
+        Err(HdmiError::TimeoutWaitingForRecenter)
     }
-    Err(HdmiError::TimeoutWaitingForRecenter { iters: max_iters })
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -589,12 +590,17 @@ mod tests {
 
     // ── recenter_fifo tests ───────────────────────────────────────────────────
 
+    /// A `wait` that tests the condition at most `n` times.
+    fn reads(n: u32) -> impl Fn(&mut dyn FnMut() -> bool) -> bool {
+        move |cond| (0..n).any(|_| cond())
+    }
+
     #[test]
     fn recenter_fifo_golden_write_sequence() {
         // FIFO_CTL initial = RECENTER_DONE so drift after masking has RECENTER_DONE set,
         // and the poll succeeds on first read.
         let bank = stateful_with(FIFO_CTL, fifo_ctl::RECENTER_DONE);
-        let result = recenter_fifo(&bank, || {}, 10);
+        let result = recenter_fifo(&bank, || {}, reads(10));
         assert!(result.is_ok());
 
         let writes = bank.writes.borrow();
@@ -620,7 +626,7 @@ mod tests {
                 calls.set(calls.get() + 1);
                 settled_after.set(Some(bank.writes.borrow().len()));
             },
-            10,
+            reads(10),
         );
         assert!(result.is_ok());
         assert_eq!(calls.get(), 1, "settle runs exactly once");
@@ -633,7 +639,7 @@ mod tests {
         // RECENTER_DONE is set in the initial state and VALID_WRITE_MASK keeps bit 14, so every
         // write carries it and the first poll read sees it.
         let bank = stateful_with(FIFO_CTL, fifo_ctl::RECENTER_DONE);
-        let result = recenter_fifo(&bank, || {}, 100);
+        let result = recenter_fifo(&bank, || {}, reads(100));
         assert!(result.is_ok());
     }
 
@@ -641,12 +647,8 @@ mod tests {
     fn recenter_fifo_timeout() {
         // FIFO_CTL = 0: RECENTER_DONE never rises.
         let bank = stateful_zero();
-        let max = 5u32;
-        let result = recenter_fifo(&bank, || {}, max);
-        assert_eq!(
-            result,
-            Err(HdmiError::TimeoutWaitingForRecenter { iters: max })
-        );
+        let result = recenter_fifo(&bank, || {}, reads(5));
+        assert_eq!(result, Err(HdmiError::TimeoutWaitingForRecenter));
     }
 
     // ── OutputBpc::from_bpc ────────────────────────────────────────

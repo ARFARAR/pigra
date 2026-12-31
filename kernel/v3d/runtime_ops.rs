@@ -39,9 +39,8 @@ use kernel::sync::Arc;
 use crate::mirror::{irq, reset, sms, tee};
 use crate::mmio_adapter::KernelBank;
 use crate::pigra_asm::MmioBank;
-use crate::bank::{CoreDevres, HubDevres, SmsDevres};
+use crate::bank::{CoreDevres, HubDevres, SmsDevres, wait_for_100ms};
 use crate::driver::{V3D_CLK, V3D_CORE_DEVRES, V3D_HUB_DEVRES, V3D_SMS_DEVRES};
-use crate::drm::PIGRA_V3D_RESET_MAX_ITERS;
 
 /// `v3d->cores` as `v3d_irq_enable`'s per-core loops (`v3d_irq.c:309`, `:314`)
 /// see it: the two values a BCM2712 can take.
@@ -65,7 +64,7 @@ pub(crate) enum V3dCores {
 /// by every GPU reset (`v3d_gem.c:146`, `crate::drm::recovery_reset_with_mmu`)
 /// and every runtime resume (`v3d_resume_sms`, `v3d_power.c:25`).
 pub(crate) fn reset_sms(dev: &kernel::device::Device, sms_bank: &impl MmioBank) {
-    if sms::reset(sms_bank, PIGRA_V3D_RESET_MAX_ITERS).is_err() {
+    if sms::reset(sms_bank, wait_for_100ms).is_err() {
         dev_err!(dev, "[drm] *ERROR* Failed to wait for SMS reset\n");
     }
 }
@@ -210,12 +209,8 @@ fn runtime_resume_clocked(bound: &Device<Bound>) -> c_int {
 
     // Mirrors v3d_resume_sms (7.2 v3d_power.c:11-28): write CLEAR_POWER_OFF
     // to TEE_CS, poll for STATE == IDLE.
-    if let Err(e) = tee::clear_power_off(&sms_bank, PIGRA_V3D_RESET_MAX_ITERS) {
-        dev_err!(
-            bound,
-            "[drm] *ERROR* Failed to power up SMS ({:?})\n", // v3d_power.c:21
-            e
-        );
+    if tee::clear_power_off(&sms_bank, wait_for_100ms).is_err() {
+        dev_err!(bound, "[drm] *ERROR* Failed to power up SMS\n"); // v3d_power.c:21
         return ETIMEDOUT.to_errno();
     }
 
@@ -394,29 +389,16 @@ fn runtime_suspend_clocked(bound: &Device<Bound>) -> c_int {
     //    TMU write-combiner. Under `V3D_CACHE_LOCK`, upstream's
     //    `cache_clean_lock` (v3d_gem.c:236): a concurrent
     //    `cache::invalidate` from a submit path must not confuse the poll for
-    //    completion.
-    if let Err(e) = crate::drm::with_cache_lock(|| {
-        crate::mirror::cache::clean(&core_bank, crate::drm::PIGRA_V3D_RESET_MAX_ITERS)
-    }) {
-        dev_err!(
-            bound,
-            "pigra-v3d: runtime_suspend — cache::clean failed: {:?}\n",
-            e
-        );
-        // Continue: upstream's `v3d_clean_caches` is a `void`, so a failed
-        // clean does not block the suspend.
-    }
+    //    completion. A failed clean is logged and does not block the suspend:
+    //    upstream's is a `void`.
+    crate::drm::clean_caches(bound, &core_bank);
 
     // 3. `v3d_idle_axi(v3d, 0)`: writes `GMP_CFG = STOP_REQ` and polls
     //    `GMP_STATUS` until the outstanding-transaction counts and
     //    `CFG_BUSY` drain. A timeout is logged and the suspend goes on, as
-    //    upstream's `DRM_ERROR` (v3d_gem.c:49).
-    if let Err(e) = crate::mirror::gmp::idle_axi(&hub_bank, crate::drm::PIGRA_V3D_RESET_MAX_ITERS) {
-        dev_err!(
-            bound,
-            "pigra-v3d: runtime_suspend — gmp::idle_axi failed: {:?}\n",
-            e
-        );
+    //    upstream's (v3d_gem.c:49).
+    if crate::mirror::gmp::idle_axi(&hub_bank, wait_for_100ms).is_err() {
+        dev_err!(bound, "[drm] *ERROR* Failed to wait for safe GMP shutdown\n");
     }
 
     // `v3d_idle_gca` is a no-op on ver >= V3D_GEN_41 (v3d_gem.c:65-68).
@@ -425,15 +407,11 @@ fn runtime_suspend_clocked(bound: &Device<Bound>) -> c_int {
     //    the GMP `STOP_REQ` from step 3, re-enable IRQs, and propagate the
     //    errno so the PM core keeps the device active (7.2
     //    v3d_power.c:64-70).
-    if let Err(e) = tee::power_off(&sms_bank, crate::drm::PIGRA_V3D_RESET_MAX_ITERS) {
+    if tee::power_off(&sms_bank, wait_for_100ms).is_err() {
         // Upstream's "Failed to power off SMS" (`v3d_power.c:40`), counted in
         // `V3D_TEE_POWER_OFF_FAIL` (`counters` debugfs).
         crate::drm::V3D_TEE_POWER_OFF_FAIL.fetch_add(1, Ordering::Relaxed);
-        dev_err!(
-            bound,
-            "[drm] *ERROR* Failed to power off SMS ({:?})\n", // v3d_power.c:40
-            e
-        );
+        dev_err!(bound, "[drm] *ERROR* Failed to power off SMS\n");
         crate::mirror::gmp::clear_stop_req(&hub_bank);
         irq::enable(&hub_bank, &core_bank, ver);
         return ETIMEDOUT.to_errno();

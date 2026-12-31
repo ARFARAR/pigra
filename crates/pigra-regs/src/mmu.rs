@@ -34,7 +34,7 @@ pub mod debug_info {
     pub const ADDR_WIDTH_BIAS: u32 = 30;
 
     /// Minimum accepted `VA_WIDTH` / `PA_WIDTH` field value.
-    /// `handle_hub` shifts the VIO_ADDR by `(va_width - 32)`, which requires
+    /// `read_mmu_violation` shifts the VIO_ADDR by `(va_width - 32)`, which requires
     /// `va_width = field + 30 >= 32`, i.e. `field >= 2`.
     pub const MIN_ADDR_WIDTH_FIELD: u32 = 2;
 }

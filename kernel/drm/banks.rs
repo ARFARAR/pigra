@@ -19,7 +19,7 @@ use kernel::str::CStrExt;
 pub(crate) const HVS_IOMEM_SIZE: usize = 0x1a000;
 
 /// `struct pigra_foreign_node` of `of_node_shim.h`, same field order. Rust
-/// reads only `vaddr` and `size`; `np` is an opaque pointer the C shim manages.
+/// reads only `vaddr` and `size`; `np`, `start` and `name` are the C shim's.
 /// There is no clock field, since a bank enables no clock: the HDMI clocks
 /// belong to the runtime PM callbacks (`hdmi_pm.rs`).
 #[repr(C)]
@@ -27,6 +27,9 @@ pub(crate) struct PigraForeignNode {
     pub vaddr: *mut u8,
     pub size:  usize,
     pub np:    *mut core::ffi::c_void,
+    /// `resource_size_t`.
+    pub start: kernel::bindings::resource_size_t,
+    pub name:  *mut core::ffi::c_char,
 }
 
 unsafe extern "C" {
@@ -58,7 +61,7 @@ unsafe impl Sync for ForeignBank {}
 
 impl ForeignBank {
     /// Acquire MMIO for the sibling DT node with the given compatible string,
-    /// mapping its `reg_index`-th resource. No clock is touched.
+    /// claiming and mapping its `reg_index`-th resource. No clock is touched.
     pub(crate) fn acquire(
         compat:    &'static kernel::str::CStr,
         reg_index: i32,

@@ -2,12 +2,11 @@
 //! V3D cache maintenance — mirrors v3d_gem.c `v3d_clean_caches` (7.2 lines 213–248)
 //! and the V3D >= 41 path of `v3d_invalidate_caches` (7.2 lines 261–273). Pi 5 is
 //! V3D 7.1, so the V3D < 41 paths (`v3d_flush_l3`, `v3d_invalidate_l2c`) are
-//! intentionally not mirrored. Polling uses a finite `max_iters` budget; the
+//! intentionally not mirrored. The caller passes the wait (`super::wait`); the
 //! `mutex_lock(&v3d->cache_clean_lock)` mutual exclusion stays in the kernel
 //! wrapper (`v3d_dev` lives there).
 
 use super::error::CacheError;
-use super::util::poll_clear;
 use crate::pigra_asm::MmioBank;
 use crate::pigra_regs::ctl;
 
@@ -19,28 +18,26 @@ use crate::pigra_regs::ctl;
 /// (7.4 v3d_gem.c:233-245), so a stuck write combiner does not leave the whole
 /// L2T dirty.
 ///
-/// `max_iters` bounds each poll loop independently.
-pub fn clean<C: MmioBank>(core_bank: &C, max_iters: u32) -> Result<(), CacheError> {
+/// `wait_for` is upstream's `wait_for(COND, 100)`, one call per phase, each with
+/// its own time.
+pub fn clean<C: MmioBank>(
+    core_bank: &C,
+    mut wait_for: impl FnMut(&mut dyn FnMut() -> bool) -> bool,
+) -> Result<(), CacheError> {
     // 7.4 v3d_gem.c:232.
     core_bank.write32(ctl::V3D_CTL_L2TCACTL, ctl::l2tcactl::TMUWCF);
-    let tmu = poll_clear(
-        core_bank,
-        ctl::V3D_CTL_L2TCACTL,
-        ctl::l2tcactl::TMUWCF,
-        max_iters,
-    );
+    // :233-234.
+    let tmu_flushed =
+        wait_for(&mut || core_bank.read32(ctl::V3D_CTL_L2TCACTL) & ctl::l2tcactl::TMUWCF == 0);
 
     // 7.4 v3d_gem.c:238-240.
     let l2t_clean = ctl::l2tcactl::L2TFLS | (ctl::l2tcactl::FLM_CLEAN << ctl::l2tcactl::FLM_SHIFT);
     core_bank.write32(ctl::V3D_CTL_L2TCACTL, l2t_clean);
-    let l2t = poll_clear(
-        core_bank,
-        ctl::V3D_CTL_L2TCACTL,
-        ctl::l2tcactl::L2TFLS,
-        max_iters,
-    );
+    // :242-243.
+    let l2t_cleaned =
+        wait_for(&mut || core_bank.read32(ctl::V3D_CTL_L2TCACTL) & ctl::l2tcactl::L2TFLS == 0);
 
-    match (tmu.is_ok(), l2t.is_ok()) {
+    match (tmu_flushed, l2t_cleaned) {
         (true, true) => Ok(()),
         (false, true) => Err(CacheError::TmuWcfTimeout),
         (true, false) => Err(CacheError::L2tCleanTimeout),
@@ -78,7 +75,7 @@ mod tests {
 
     use crate::error::CacheError;
     use crate::pigra_regs::ctl;
-    use pigra_test_bank::{RecordingBank, StatefulBank};
+    use pigra_test_bank::{RecordingBank, StatefulBank, looks};
 
     use super::{clean, invalidate};
 
@@ -114,7 +111,7 @@ mod tests {
             }
         });
 
-        let result = clean(&bank, 16);
+        let result = clean(&bank, looks(16));
         assert_eq!(result, Ok(()));
 
         let writes = bank.writes.borrow();
@@ -135,7 +132,7 @@ mod tests {
             }
         });
 
-        let result = clean(&bank, 4);
+        let result = clean(&bank, looks(4));
         assert_eq!(result, Err(CacheError::TmuWcfTimeout));
     }
 
@@ -159,7 +156,7 @@ mod tests {
             }
         });
 
-        let result = clean(&bank, 4);
+        let result = clean(&bank, looks(4));
         assert_eq!(result, Err(CacheError::L2tCleanTimeout));
     }
 

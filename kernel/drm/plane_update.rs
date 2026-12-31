@@ -15,9 +15,9 @@
 //! probe and nulled by `PinnedDrop` before the bank is unmapped; every entry point
 //! checks it.
 
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::mirror::pigra_hvs::range_alloc::SpinCell;
 use crate::mirror::pigra_hvs::{
     BlendMode, ColorEncoding, ColorRange, DlistError, PlaneHwInputs, PlaneModifier,
     RefusalLevel, Rotation, Stepping, async_set_fb_live, compute_plane_dlist, page_flip_to,
@@ -983,20 +983,50 @@ struct FlushScratch {
     layout: [PlaneLayout; PIGRA_MAX_PLANES_PER_CRTC],
 }
 
+unsafe extern "C" {
+    /// modeset_shim.h: the flush mutex of an HVS channel (`< NUM_CHANNELS`).
+    fn pigra_drm_flush_lock(channel: u32);
+    fn pigra_drm_flush_unlock(channel: u32);
+}
+
+/// The channels' flush scratch, each under its channel's flush mutex.
+struct FlushCells([UnsafeCell<FlushScratch>; NUM_CHANNELS]);
+
+// SAFETY: every access to a cell goes through `with`, which holds its mutex.
+unsafe impl Sync for FlushCells {}
+
+impl FlushCells {
+    /// Run `f` on channel `ch`'s scratch with the channel's flush mutex held. Process
+    /// context; `ch < NUM_CHANNELS`, which every caller has checked.
+    fn with<R>(&self, ch: usize, f: impl FnOnce(&mut FlushScratch) -> R) -> R {
+        let cell = &self.0[ch];
+        // SAFETY: a static mutex, `ch` in range (the index above); may sleep.
+        unsafe { pigra_drm_flush_lock(ch as u32) };
+        // SAFETY: the mutex is held, so this is the only reference to the scratch.
+        let r = f(unsafe { &mut *cell.get() });
+        // SAFETY: pairs the lock above, same task.
+        unsafe { pigra_drm_flush_unlock(ch as u32) };
+        r
+    }
+}
+
 /// Per-channel flush scratch. DRM serialises the flushes of one CRTC, so another flush
-/// never contends for the guard; it makes the exclusivity checked instead of assumed.
-/// The async writers of a plane's stored words take the same guard, without the
+/// never contends for the mutex; it makes the exclusivity checked instead of assumed.
+/// The async writers of a plane's stored words take the same mutex, without the
 /// scratch: the page flip's completion (`pigra_drm_async_flip_commit`) and the cursor
 /// update (`pigra_drm_async_update`). So a flush never copies half-rewritten words and
 /// never publishes the channel's next list between their live-record reads and their
-/// writes. Process context only (the flush, the async commit, the flip ioctl and its
-/// completion work), never from an IRQ.
-static FLUSH_SCRATCH: [SpinCell<FlushScratch>; NUM_CHANNELS] = [const {
-    SpinCell::new(FlushScratch {
-        words: [[0; DLIST_BUF_WORDS]; PIGRA_MAX_PLANES_PER_CRTC],
-        layout: [PlaneLayout::ZERO; PIGRA_MAX_PLANES_PER_CRTC],
-    })
-}; NUM_CHANNELS];
+/// writes. vc4 orders the two with no lock at all. Process context only (the flush, the
+/// async commit, the flip ioctl and its completion work), never from an IRQ or under a
+/// spinlock.
+static FLUSH_SCRATCH: FlushCells = FlushCells(
+    [const {
+        UnsafeCell::new(FlushScratch {
+            words: [[0; DLIST_BUF_WORDS]; PIGRA_MAX_PLANES_PER_CRTC],
+            layout: [PlaneLayout::ZERO; PIGRA_MAX_PLANES_PER_CRTC],
+        })
+    }; NUM_CHANNELS],
+);
 
 /// Lines a flush-path refusal prints before falling back to one in
 /// `FLUSH_LOG_EVERY` (the `HANDLE_ERROR` cadence below).
@@ -1165,7 +1195,7 @@ pub unsafe extern "C" fn pigra_drm_flush_planes(
         None => return einval(),
     };
 
-    FLUSH_SCRATCH[ch].with(|sc| {
+    FLUSH_SCRATCH.with(ch, |sc| {
         // SAFETY: forwarded caller contract on `descs` / `n`, validated above.
         unsafe {
             flush_locked(
@@ -1212,7 +1242,8 @@ unsafe fn flush_locked(
 ) -> core::ffi::c_int {
     let n_planes = n as usize;
     // `enable_bg_fill = true` until the bottom-most plane decides (vc4_hvs.c:1810,
-    // :1842-1854): a list without planes keeps the fill on.
+    // :1842-1854): a list without visible planes keeps the fill on, where
+    // upstream also asks an off-screen plane (deviation DEV-143).
     let mut needs_bg_fill = true;
 
     // Diagnostic only (see `COMMITTED_HVS_LOAD`); nothing below branches on either sum.
@@ -1317,14 +1348,16 @@ unsafe fn flush_locked(
     // writes it, because two CRTCs flushing in parallel could scan PPF kernels that are
     // not uploaded yet.
 
+    // The register reads vc4's flush does not have are made only under `verbose`.
+    let diag_reads = crate::verbose::enabled();
     // Diagnostic: this LACT read must come before `atomic_flush` below, whose
     // `install_dlist_pointer` writes this commit's `swap_dlist_off` to LPTRS, so that it
     // is compared with the previous commit's install (`DLIST_STALE_LATCH_COUNT`).
-    let dl_off = match stepping {
-        Stepping::C0 => crate::pigra_regs::hvs::scaler6_dispx_dl_c0(ch),
-        Stepping::D0 => crate::pigra_regs::hvs::scaler6_dispx_dl_d0(ch),
+    let lact = if diag_reads {
+        crate::mirror::pigra_hvs::channel::read_dl(&bank, stepping, ch)
+    } else {
+        None
     };
-    let lact = bank.read32(dl_off) & crate::pigra_regs::hvs::dispx_dl::LACT_MASK;
     let last_installed = LAST_INSTALLED_DLIST_OFF[ch].load(Ordering::Relaxed);
 
     let mut slices: [&[u32]; PIGRA_MAX_PLANES_PER_CRTC] = [&[]; PIGRA_MAX_PLANES_PER_CRTC];
@@ -1354,6 +1387,11 @@ unsafe fn flush_locked(
     // write below, so a retire can only over-estimate the hardware's use of the range
     // (stale instead of free now), never under-estimate it.
     crate::plane_alloc::dlist_mark_programmed(dlist_id);
+    // `hvs->bg_fill[channel] = enable_bg_fill` (vc4_hvs.c:1897), before the LPTRS write
+    // (:1921-1924), which `atomic_flush` ends with: an end-of-frame interrupt that
+    // follows the latch of this list must find this list's value. `ABLATION_BGND_MARKER`
+    // is part of it: the interrupt rewrites BGENB from this flag every frame.
+    BG_FILL_WANTED[ch].store(inputs.enable_bg_fill, Ordering::Release);
     // The mirror rejects only what the checks above already exclude (bad channel, a dlist
     // over the HVS RAM capacity), so a failure here means that caller and mirror
     // disagree: report EIO, not the EINVAL of the argument validation.
@@ -1457,7 +1495,7 @@ unsafe fn flush_locked(
 
     // Diagnostic: judge the LACT read taken above. `last_installed == u32::MAX` means no
     // earlier commit on this channel, so the first commit never counts as a mismatch.
-    if last_installed != u32::MAX && lact != last_installed {
+    if let Some(lact) = lact.filter(|&l| last_installed != u32::MAX && l != last_installed) {
         DLIST_STALE_LATCH_COUNT.fetch_add(1, Ordering::Relaxed);
         // `FLUSH_DIAG_COUNT` as in the plane-count event above.
         let event_commit = FLUSH_DIAG_COUNT.load(Ordering::Relaxed);
@@ -1469,9 +1507,8 @@ unsafe fn flush_locked(
         DLIST_STALE_LATCH_EVENT_EXPECTED[ring_idx].store(last_installed, Ordering::Relaxed);
         DLIST_STALE_LATCH_EVENT_ACTUAL[ring_idx].store(lact, Ordering::Relaxed);
     }
-    // The list this one replaces is stamped `FRCNT + 1` and released by the FRCNT sweep
-    // when its CRTC state is destroyed (`pigra_drm_dlist_retire`, vc4_hvs.c:1156-1194),
-    // not here.
+    // The list this one replaces is stamped `FRCNT + 1` when its CRTC state is destroyed
+    // (`pigra_drm_dlist_retire`, vc4_hvs.c:1156-1194) and freed by the sweep, not here.
     LAST_INSTALLED_DLIST_OFF[ch].store(swap_dlist_off, Ordering::Relaxed);
 
     // Diagnostic knob: skip everything after the hardware flush.
@@ -1484,11 +1521,6 @@ unsafe fn flush_locked(
     //     A plane's record names the channel of the last flush that composed it; this
     //     channel then withdraws every record it owns but did not publish, so the async
     //     paths fail closed for absent planes, whatever order the two CRTCs flush in.
-    //
-    //     `BG_FILL_WANTED` is published here too, so the EOF interrupt sees the value
-    //     that belongs to the dlist (vc4_hvs.c:1897). `ABLATION_BGND_MARKER` is part of
-    //     it: the EOF interrupt rewrites BGENB from this flag every frame.
-    BG_FILL_WANTED[ch].store(needs_bg_fill || ABLATION_BGND_MARKER, Ordering::Release);
     LIVE_REGION_BASE_DWORDS[ch].store(swap_dlist_off, Ordering::Release);
     let chv = ch as u32;
     let mut published: u32 = 0;
@@ -1519,14 +1551,17 @@ unsafe fn flush_locked(
     // 7c. Rate-limited diagnostic lines under `verbose`, from one readback pass after
     //     the flush. Nothing outside the block reads the counters it updates.
     //
-    //     `read_error_regs` (the BAD_* registers exist on C0 only; HANDLE_ERROR,
-    //     FETCH_STATUS and FETCHER_STATUS on both steppings) runs on every flush, so the
-    //     HANDLE_ERROR check below does not depend on the rate limit.
-    let errs = crate::mirror::pigra_hvs::read_error_regs(&bank, stepping);
+    //     Under `verbose` `read_error_regs` (the BAD_* registers exist on C0 only;
+    //     HANDLE_ERROR, FETCH_STATUS and FETCHER_STATUS on both steppings) runs on every
+    //     flush, so the HANDLE_ERROR check below does not depend on the rate limit.
     static FLUSH_DIAG_COUNT: core::sync::atomic::AtomicU32 =
         core::sync::atomic::AtomicU32::new(0);
     let diag_count = FLUSH_DIAG_COUNT.fetch_add(1, Ordering::AcqRel);
-    if crate::verbose::enabled() && (diag_count < 5 || diag_count.is_multiple_of(60)) {
+    if !diag_reads {
+        return 0;
+    }
+    let errs = crate::mirror::pigra_hvs::read_error_regs(&bank, stepping);
+    if diag_count < 5 || diag_count.is_multiple_of(60) {
         // Words 0 and 3 of the bottom plane's list; 0 when the list has no
         // plane or fewer words.
         let dlist_w0 = slices[0].first().copied().unwrap_or(0);
@@ -1872,11 +1907,11 @@ pub unsafe extern "C" fn pigra_drm_async_update(
     let base = crate::driver::HVS_BANK_BASE.load(Ordering::Acquire);
 
     // The copy and the live write happen together under the channel's flush
-    // guard, so a flush never copies half of the words and never publishes a
+    // mutex, so a flush never copies half of the words and never publishes a
     // list between the record reads and the writes.
-    let patched = FLUSH_SCRATCH[ch].with(|_| {
+    let patched = FLUSH_SCRATCH.with(ch, |_| {
         // SAFETY: caller contract; every other writer or reader of these
-        // words takes this guard, held here.
+        // words takes this mutex, held here.
         let (w, new) = unsafe { (&mut *cur, &*new_words) };
         let offsets = [w.pos0, w.pos2, w.ptr0[0]];
         for &off in &offsets {
@@ -2137,7 +2172,7 @@ pub(crate) unsafe extern "C" fn pigra_drm_async_flip_commit(
         return ENODEV.to_errno();
     }
     let pairs = || pt.offset.iter().zip(pt.ptr0.iter()).zip(pt.ptr1.iter()).take(n);
-    FLUSH_SCRATCH[ch].with(|_| {
+    FLUSH_SCRATCH.with(ch, |_| {
         // Write the pairs into the live list iff it holds build `seq` of this
         // plane on this channel, every pair inside the plane's live words.
         let write_live = |seq: u32| -> bool {
@@ -2159,7 +2194,7 @@ pub(crate) unsafe extern "C" fn pigra_drm_async_flip_commit(
             true
         };
         // SAFETY: caller contract (current state, primary lock held); the
-        // flush and the other async writer take this guard, held here.
+        // flush and the other async writer take this mutex, held here.
         let w = unsafe { &mut *words };
         if w.seq != pt.seq {
             write_live(pt.seq);
@@ -2192,7 +2227,9 @@ pub(crate) unsafe extern "C" fn pigra_drm_async_flip_commit(
 // per channel (`platform_get_irq_byname(pdev, "chN-eof")` and `devm_request_irq`, as
 // vc4_hvs.c:2801-2824). Upstream sets or clears `SCALER6_DISPX_CTRL1.BGENB` from the
 // `bg_fill[channel]` flag of atomic_flush (vc4_hvs.c:2076-2101); here
-// `pigra_hvs::handle_eof_irq` does it from the channel's `BG_FILL_WANTED` cell.
+// `pigra_hvs::handle_eof_irq` does it from the channel's `BG_FILL_WANTED` cell. Then, as
+// upstream (:2099), it starts the sweep of the stale dlists
+// (`plane_alloc::schedule_dlist_sweep`).
 //
 // deviation DEV-16: `vc4_hvs_irq_enable_eof` / `_clear_eof` (vc4_hvs.c:1021-1085) switch
 // the line with `enable_irq` / `disable_irq_nosync` as dlist entries go stale and are
@@ -2212,7 +2249,8 @@ const EOF_IRQ_HANDLED: core::ffi::c_int = 1;
 ///
 /// Returns `IRQ_NONE` (0) when the HVS bank or the stepping is unset or the channel is
 /// out of range. Otherwise runs `pigra_hvs::handle_eof_irq` with the channel's
-/// `BG_FILL_WANTED` and returns `IRQ_HANDLED` (1).
+/// `BG_FILL_WANTED`, queues the dlist sweep if a list is stale and returns
+/// `IRQ_HANDLED` (1).
 ///
 /// # Safety
 ///
@@ -2233,6 +2271,7 @@ pub extern "C" fn pigra_drm_hvs_eof_irq_ch(channel: u32) -> core::ffi::c_int {
     // Diagnostic knob: acknowledge only, no BGENB write. HANDLED, so that the line does
     // not count as spurious.
     if ABLATE_FLUSH_ADDITIONS {
+        crate::plane_alloc::schedule_dlist_sweep();
         return EOF_IRQ_HANDLED;
     }
     let base = crate::driver::HVS_BANK_BASE.load(Ordering::Acquire);
@@ -2244,10 +2283,13 @@ pub extern "C" fn pigra_drm_hvs_eof_irq_ch(channel: u32) -> core::ffi::c_int {
         Err(_) => return EOF_IRQ_NONE,
     };
     let bank = hvs_bank(base);
-    // Diagnostic: sample the fetch and error status once per frame, channel 0 only. These
-    // registers are global, with the same offsets on C0 and D0 (vc4_regs.h:576-578,
-    // :707-709).
-    if ch == 0 {
+    // Diagnostic, under `verbose` only, as upstream's handler reads none of these: sample
+    // the fetch and error status once per frame, channel 0 only. These registers are
+    // global, with the same offsets on C0 and D0 (vc4_regs.h:576-578, :707-709).
+    if ch == 0 && !crate::verbose::enabled() {
+        // The next frame sampled must not be compared with a frame long past.
+        EOF_PREV_FRCNT.store(u32::MAX, Ordering::Relaxed);
+    } else if ch == 0 {
         eof_status_record(
             0,
             bank.read32(crate::pigra_regs::hvs::SCALER6_FETCHER_STATUS),
@@ -2290,7 +2332,35 @@ pub extern "C" fn pigra_drm_hvs_eof_irq_ch(channel: u32) -> core::ffi::c_int {
     if last != CTRL1_BGENB_UNKNOWN && last != found as u8 {
         CTRL1_BGENB_CLOBBERED[ch].fetch_add(1, Ordering::Relaxed);
     }
+    crate::plane_alloc::schedule_dlist_sweep(); // vc4_hvs.c:2099
     EOF_IRQ_HANDLED
+}
+
+/// Point the output mux of HVS channel 1 at HDMI1: the body of
+/// `vc6_hvs_pv_muxing_commit` for that encoder (vc4_kms.c:376-378, :391-394), run by the
+/// commit tail when a commit enables the CRTC, before its planes. With the value the
+/// firmware or another driver may have left (2, the transposer) HDMI1 shows nothing,
+/// without an error. Commits of the one CRTC of channel 1 are the only writers of
+/// `SCALER6_CONTROL` after probe, so it takes no lock, as upstream.
+///
+/// # Safety
+///
+/// Not an `unsafe fn`: no argument. Process context, inside `pigra_drm_hw_enter`, which
+/// keeps `HVS_BANK_BASE` mapped and clocked; a null base is reported.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn pigra_drm_hvs_mux_dsp1_hdmi1() {
+    let base = crate::driver::HVS_BANK_BASE.load(Ordering::Acquire);
+    if base.is_null() {
+        kernel::pr_err!("pigra-drm: ch1 output mux not written: no HVS\n");
+        return;
+    }
+    if crate::verbose::enabled() {
+        kernel::pr_info!("pigra-drm: commit_tail step R0m hvs DSP1_TARGET=HDMI1 (inst=1)\n");
+    }
+    crate::mirror::pigra_hvs::init::set_dsp1_target(
+        &hvs_bank(base),
+        crate::pigra_regs::hvs::control::DSP1_TARGET_HDMI1,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2308,28 +2378,29 @@ pub extern "C" fn pigra_drm_hvs_eof_irq_ch(channel: u32) -> core::ffi::c_int {
 // would need a per-instance flag beside `COMMITTED_DLIST_DWORDS`.
 // ---------------------------------------------------------------------------
 
-/// The flip-done gate modeset_shim.c calls in the vblank interrupt. Returns non-zero
-/// when the pending flip event may be sent on this vblank, 0 to defer it.
+/// The flip-done gate modeset_shim.c calls in the vblank interrupt. Reads the latched
+/// dlist head at every call, as vc4_crtc.c:861-863 does whether or not an event waits,
+/// and returns non-zero when it is the committed one, so that a waiting flip event may be
+/// sent on this vblank; 0 defers it. `event_waits` only decides whether a mismatch counts
+/// as a deferral.
 ///
 /// # Safety
 ///
 /// Not an `unsafe fn`: `instance` is bounds-checked and no pointer crosses the ABI. The
 /// contract is the context: this runs inside the PV vblank hard-IRQ handler, from
-/// `pigra_drm_check_and_deliver_flip_done`, twice per delivery: an unlocked probe and a
-/// second check under `crtc->dev->event_lock`. It must not sleep and must change nothing
-/// but diagnostic counters. `HVS_BANK_BASE` must name a live HVS mapping for the call:
-/// the PV IRQ is freed before `PinnedDrop` nulls it and the mapping goes. A null bank, an
-/// unset stepping or a `COMMITTED_DLIST_DWORDS` still at its sentinel returns 0, which
-/// defers the event.
+/// `pigra_drm_check_and_deliver_flip_done`, once per vblank under
+/// `crtc->dev->event_lock`. It must not sleep and must change nothing but diagnostic
+/// counters. `HVS_BANK_BASE` must name a live HVS mapping for the call: the PV IRQ is
+/// freed before `PinnedDrop` nulls it and the mapping goes. A null bank, an unset
+/// stepping or a `COMMITTED_DLIST_DWORDS` still at its sentinel returns 0, which defers
+/// the event.
 #[unsafe(no_mangle)]
-pub extern "C" fn pigra_drm_should_deliver_flip_done(instance: u32) -> core::ffi::c_int {
+pub extern "C" fn pigra_drm_should_deliver_flip_done(
+    instance: u32,
+    event_waits: bool,
+) -> core::ffi::c_int {
     let ch = instance as usize;
     if ch >= NUM_CHANNELS {
-        return 0;
-    }
-    let committed = COMMITTED_DLIST_DWORDS[ch].load(Ordering::Acquire);
-    // No commit since insmod: defer, because there is no committed offset to compare.
-    if committed == u32::MAX {
         return 0;
     }
     let base = crate::driver::HVS_BANK_BASE.load(Ordering::Acquire);
@@ -2341,33 +2412,34 @@ pub extern "C" fn pigra_drm_should_deliver_flip_done(instance: u32) -> core::ffi
         Err(_) => return 0,
     };
     let bank = hvs_bank(base);
+    let committed = COMMITTED_DLIST_DWORDS[ch].load(Ordering::Acquire);
     // feeds_txp = false: no CRTC here feeds the TXP.
-    match crate::mirror::pigra_hvs::should_deliver_flip_done(&bank, stepping, ch, committed, false)
-    {
-        Some(true) if ABLATION_FLIP_DONE_EXTRA_FRAMES > 0 => {
-            // Keep deferring for N more vblanks after the gate first says yes. The count is
-            // keyed on the committed head, so a new commit restarts the hold.
-            let prev = FLIP_HOLD_HEAD[ch].swap(committed, Ordering::AcqRel);
-            let held = if prev == committed {
-                FLIP_HOLD_COUNT[ch].fetch_add(1, Ordering::AcqRel) + 1
-            } else {
-                FLIP_HOLD_COUNT[ch].store(1, Ordering::Release);
-                1
-            };
-            if held > ABLATION_FLIP_DONE_EXTRA_FRAMES {
-                1
-            } else {
-                GATE_DIAG_DEFER.fetch_add(1, Ordering::AcqRel);
-                0
-            }
+    let latched =
+        crate::mirror::pigra_hvs::should_deliver_flip_done(&bank, stepping, ch, committed, false);
+    // No commit since insmod: defer, because there is no committed offset to compare.
+    if !event_waits || committed == u32::MAX {
+        return 0;
+    }
+    if latched == Some(true) {
+        if ABLATION_FLIP_DONE_EXTRA_FRAMES == 0 {
+            return 1;
         }
-        Some(true) => 1,
-        _ => {
-            // See `GATE_DIAG_DEFER`.
-            GATE_DIAG_DEFER.fetch_add(1, Ordering::AcqRel);
-            0
+        // Keep deferring for N more vblanks after the gate first says yes. The count is
+        // keyed on the committed head, so a new commit restarts the hold.
+        let prev = FLIP_HOLD_HEAD[ch].swap(committed, Ordering::AcqRel);
+        let held = if prev == committed {
+            FLIP_HOLD_COUNT[ch].fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            FLIP_HOLD_COUNT[ch].store(1, Ordering::Release);
+            1
+        };
+        if held > ABLATION_FLIP_DONE_EXTRA_FRAMES {
+            return 1;
         }
     }
+    // See `GATE_DIAG_DEFER`.
+    GATE_DIAG_DEFER.fetch_add(1, Ordering::AcqRel);
+    0
 }
 
 /// Per channel: scanout-position queries on an interlaced mode since insmod, the

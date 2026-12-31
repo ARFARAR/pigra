@@ -251,6 +251,14 @@ int pigra_hevc_rs_arm_async(
 	u32 src_size,
 	const struct pigra_hevc_dst_desc *dst);
 
+/* A frame pigra_hevc_rs_arm_async has just refused. 1: older frames are still
+ * in the decoder, the frame now waits behind them and the IRQ thread or the
+ * watchdog completes it with ERROR, buffers, request and job_finish. 0:
+ * nothing is in front of it and the caller completes it now. Same arguments
+ * and liveness gate as the arm_async call. */
+int pigra_hevc_rs_queue_refused(void *ctx_ptr, void *stream, void *src_vb_ptr,
+				void *dst_vb_ptr, void *src_req);
+
 /* Resolve the frame's DPB entries to CAPTURE buffers by timestamp: the
  * buffers' DMA addresses and their vb2 index, which is the colmv slot.
  * Mirrors upstream's lookup (hevc_d_h265.c:1899-1934).
@@ -333,6 +341,11 @@ u64 pigra_hevc_ktime_ns(void);
  */
 
 struct clk;
+
+/* The request_mem_region half of the two devm_platform_ioremap_resource_byname
+ * calls of hevc_d_hw_probe (hevc_d_hw.c:419-425). Held until the driver
+ * unbinds or its probe fails. 0 or a negative errno. */
+int pigra_hevc_claim_regs(void *dev);
 
 /* Mirror of get_max_clock_rate (hevc_d_hw.c:377-396), run by probe
  * (kernel/hevc/driver.rs) as upstream runs it. On 0, *rate holds the

@@ -17,7 +17,7 @@ use pigra_cref::{
     cref_core_irq_bits, cref_mmu_violation_bits, pigra_cref_v3d_core_irq_events,
     pigra_cref_v3d_mmu_violation_kind, pigra_cref_v3d71_mmu_error_line,
 };
-use pigra_drm::irq::{CoreIrqEvents, MmuViolationKind, handle_hub};
+use pigra_drm::irq::{CoreIrqEvents, MmuViolationKind, handle_hub, read_mmu_violation};
 use proptest::prelude::*;
 
 /// Pack `CoreIrqEvents` into the same `u32` layout the cref C produces.
@@ -135,7 +135,7 @@ fn mmu_violation_kind_bits() {
 
 /// The line 7.2 `v3d_hub_irq` prints for an MMU violation (v3d_irq.c:177-239;
 /// the cref is that code verbatim, `drm_dbg` → `snprintf`) equals what the
-/// kernel wrapper prints: `handle_hub` + `Display for MmuViolation` + the
+/// kernel wrapper prints: `handle_hub` + `read_mmu_violation` + `Display for MmuViolation` + the
 /// `"\n"` of its `format_args!("{}\n", mmu)` (kernel/v3d/driver.rs). Every
 /// 8-bit `VIO_ID` (the 0x7F mask and its aliases), every non-empty WRV/PTI/CAP
 /// set, edge `VIO_ADDR` values, `va_width` 32 and 40.
@@ -181,9 +181,7 @@ fn mmu_error_line_parity_v3d71() {
                     regs.insert(mmu::V3D_MMU_VIO_ID, vio_id);
                     regs.insert(mmu::V3D_MMU_VIO_ADDR, vio_addr_reg);
                     let bank = StatefulBank::new(regs, |_state, _off, cur, _idx| cur);
-                    let vio = handle_hub(&bank, 71, va_width)
-                        .mmu
-                        .expect("an MMU bit is set");
+                    let vio = read_mmu_violation(&bank, 71, va_width, handle_hub(&bank, 71).mmu);
                     assert_eq!(
                         format!("{vio}\n"),
                         c,

@@ -203,7 +203,18 @@ impl platform::Driver for PigraHevcDriver {
             crate::irq::reset_irq_cursors();
 
             // The two register banks (hevc_d_hw.c:419-425): "intc" is `reg`
-            // index 1 (0x1000 bytes), "hevc" index 0 (bcm2712-ds.dtsi).
+            // index 1 (0x1000 bytes), "hevc" index 0 (bcm2712-ds.dtsi). The
+            // shim claims their address ranges. `iomap_exclusive_sized` cannot:
+            // it requests a child of the device's own resource
+            // (rust/kernel/io/resource.rs), which a device tree device has
+            // outside `iomem_resource`, and releases it from `iomem_resource`.
+            // The claim would not be in /proc/iomem and would outlast the bind.
+            // The cast is `v4l2_prepare`'s: `Device` is repr(transparent) over
+            // `struct device`, and its `as_raw` is private.
+            let dev_raw: *mut core::ffi::c_void =
+                core::ptr::from_ref(bound_dev).cast_mut().cast();
+            // SAFETY: the platform device being probed.
+            kernel::error::to_result(unsafe { crate::v4l2::pigra_hevc_claim_regs(dev_raw) })?;
             let intc_request = pdev.io_request_by_index(1).ok_or(ENODEV)?;
             let intc: Arc<IntcDevres> = Arc::new(
                 intc_request
@@ -320,10 +331,14 @@ impl platform::Driver for PigraHevcDriver {
             // `pigra_hevc_device_run` without a `Device<Bound>`. The queue lock
             // is heap-pinned because a kernel lock must not move. It is a mutex:
             // every taker may sleep, and executors hold it across sleeps
-            // (submit.rs `IN_FLIGHT_QUEUE`).
+            // (submit.rs `IN_FLIGHT_QUEUE`). Its capacity is the most jobs it
+            // can hold (pipeline.rs «Invariants»), so a push never allocates.
             let queue_pinned: Pin<KBox<crate::submit::InFlightQueue>> = KBox::pin_init(
                 kernel::sync::new_mutex!(
-                    kernel::alloc::KVec::new(),
+                    kernel::alloc::KVec::with_capacity(
+                        crate::mirror::pipeline::MAX_DEPTH + 1,
+                        GFP_KERNEL
+                    )?,
                     "pigra_hevc_in_flight_queue"
                 ),
                 GFP_KERNEL,

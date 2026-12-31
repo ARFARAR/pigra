@@ -263,7 +263,8 @@ impl ThreadedHandler for HevcIrqHandler<'_> {
             VP9_SEQ.fetch_add(1, Ordering::Release);
         }
         HANDLED_COUNT.fetch_add(1, Ordering::Relaxed);
-        // The completion helpers can sleep, so the thread does the rest.
+        // The completion helpers can sleep, so the thread does the rest
+        // (deviation DEV-152).
         ThreadedIrqReturn::WakeThread
     }
 

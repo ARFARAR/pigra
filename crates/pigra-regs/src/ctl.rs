@@ -147,7 +147,7 @@ pub mod cle {
     /// Read-only diagnostic; no submit path reads it.
     pub const V3D_CLE_CT0EA: usize = 0x00108;
     /// `V3D_CLE_CT1EA` — render thread end address (live). v3d_regs.h:296.
-    /// Read-only diagnostic, printed when a render job times out.
+    /// No path reads it.
     pub const V3D_CLE_CT1EA: usize = 0x0010c;
     /// `V3D_CLE_CT0CA` — binner thread current address (live). v3d_regs.h:298.
     pub const V3D_CLE_CT0CA: usize = 0x00110;

@@ -12,7 +12,7 @@ on them unchanged.
 | `pigra_hevc` | the HEVC decoder | `rpi-hevc-dec` |
 
 **Status: experimental.** The stack is tested by its author on one board, a Raspberry Pi 5 Model B with
-the D0 stepping of the BCM2712. Everything, the kernel included, was built and tested with Rust 1.99.1 on Linux 7.4.0; other
+the D0 stepping of the BCM2712. Everything, the kernel included, was built and tested with Rust 1.101.0 on Linux 7.4.0; other
 versions are untested. Expect bugs. A bug in a kernel driver can hang the machine and lose unsaved data. This
 project is not affiliated with Raspberry Pi Ltd or Broadcom.
 
@@ -41,10 +41,10 @@ measurement. Both columns are from the same overclocked board on the same day:
 
 | | pigra | C drivers |
 |---|---|---|
-| glmark2 (four scenes), window | 1575 | 1578 |
-| glmark2 (four scenes), off screen | 590 | 591 |
-| HEVC 3840x2160, 8 bit, 118 Mbit/s | 97 fps | 96 fps |
-| HEVC 3840x2160, 10 bit, 29 Mbit/s | 63 fps | 64 fps |
+| glmark2 (four scenes), window | 1576 | 1556 |
+| glmark2 (four scenes), off screen | 591 | 589 |
+| HEVC 3840x2160, 8 bit, 118 Mbit/s | 95 fps | 94 fps |
+| HEVC 3840x2160, 10 bit, 29 Mbit/s | 61 fps | 61 fps |
 
 **With two monitors under load, pigra puts more frames on the screen.** With 3D in a window on one monitor and a 4K video on
 the other, the C driver makes each output wait for the other, so both run at the rate of the slower one. pigra schedules

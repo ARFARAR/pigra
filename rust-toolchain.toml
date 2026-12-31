@@ -1,7 +1,7 @@
 [toolchain]
-# The rustc the Linux 7.4 kernel is built with (CONFIG_RUSTC_VERSION_TEXT = rustc 1.99.1), so that a
+# The rustc the Linux 7.4 kernel is built with (CONFIG_RUSTC_VERSION_TEXT = rustc 1.101.0), so that a
 # feature stabilised later fails here and not first in the module build.
-channel = "1.99.1"
+channel = "1.101.0"
 components = ["rust-src", "rustfmt", "clippy", "llvm-tools-preview"]
 # aarch64-unknown-none-softfloat is the target Kbuild compiles every module for
 # (arch/arm64/Makefile:52).

@@ -4,7 +4,8 @@
  * 7.4 drivers/gpu/drm/v3d/:
  *   - `v3d_clean_caches` (v3d_gem.c:214-248), whole body;
  *   - the progress snapshot of a CSD job: the assignment in `v3d_csd_job_run`
- *     (v3d_sched.c:371) and `v3d_csd_job_timedout` (v3d_sched.c:777-794).
+ *     (v3d_sched.c:371) and `v3d_csd_job_timedout` (v3d_sched.c:777-794), both
+ *     with mainline commit d0734ce1015e applied (deviation DEV-135).
  *
  * Changes to the upstream text:
  *   - MMIO goes to a recording bank with one register, L2TCACTL. A busy bit
@@ -14,8 +15,8 @@
  *     by a time;
  *   - `drm_err` records which line was printed;
  *   - the `cache_clean_lock` guard and the two trace points are dropped;
- *   - the CSD register read is the caller's value, and
- *     `v3d_gpu_reset_for_timeout` is its return code.
+ *   - the two CSD register reads are the caller's values, the `v3d->ver` test
+ *     is dropped (7.1 only), and `v3d_gpu_reset_for_timeout` is the return code.
  */
 
 #include <stdint.h>
@@ -108,30 +109,47 @@ void pigra_cref_v3d_clean_caches(struct cref_clean *c, uint32_t max_iters)
 	}
 }
 
-/* The two fields of `struct v3d_csd_job` the timeout path uses (v3d_drv.h);
+#define V3D_GET_FIELD(word, field) (((word) & field##_MASK) >> field##_SHIFT)
+
+/* v3d_regs.h of d0734ce1015e */
+#define V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS_MASK  0x000003f8u /* V3D_MASK(9, 3) */
+#define V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS_SHIFT 3
+
+/* The fields of `struct v3d_csd_job` the timeout path uses (v3d_drv.h);
  * zero-allocated, as the job. */
 struct cref_csd_job {
 	uint32_t cfg4;		/* args.cfg[4] */
-	uint32_t timedout_batches;
+	uint32_t timedout_batches, timedout_sg_ids;
 };
 
-_Static_assert(sizeof(struct cref_csd_job) == 8, "struct cref_csd_job layout");
+_Static_assert(sizeof(struct cref_csd_job) == 12, "struct cref_csd_job layout");
 
-/* v3d_csd_job_run, v3d_sched.c:371 */
+/* v3d_csd_job_run, v3d_sched.c:371, and the line d0734ce1015e adds */
 void pigra_cref_v3d_csd_job_run(struct cref_csd_job *job)
 {
 	job->timedout_batches = job->cfg4;
+	job->timedout_sg_ids = 0;
 }
 
-/* v3d_csd_job_timedout, v3d_sched.c:777-794. `batches` is the value of
- * V3D_CSD_CURRENT_CFG4. Returns 1 for the GPU reset, 0 for NO_HANG. */
-uint32_t pigra_cref_v3d_csd_job_timedout(struct cref_csd_job *job, uint32_t batches)
+/* v3d_csd_job_timedout, v3d_sched.c:777-794 with d0734ce1015e. `batches` is the
+ * value of V3D_CSD_CURRENT_CFG4, `ext_status` of V3D_V7_CSD_EXT_STATUS. Returns
+ * 1 for the GPU reset, 0 for NO_HANG. */
+uint32_t pigra_cref_v3d_csd_job_timedout(struct cref_csd_job *job, uint32_t batches,
+					 uint32_t ext_status)
 {
+	/* Once the last batch has started, CFG4 no longer changes until the
+	 * dispatch completes. On V3D 7.x, supergroups that complete in that
+	 * window release their ID, so count that as progress too.
+	 */
+	uint32_t sg_ids = V3D_GET_FIELD(ext_status,
+					V3D_V7_CSD_EXT_STATUS_NUM_ALLOCED_SG_IDS);
+
 	/* If we've made progress, skip reset, add the job to the pending
 	 * list, and let the timer get rearmed.
 	 */
-	if (job->timedout_batches != batches) {
+	if (job->timedout_batches != batches || job->timedout_sg_ids != sg_ids) {
 		job->timedout_batches = batches;
+		job->timedout_sg_ids = sg_ids;
 
 		return 0;
 	}

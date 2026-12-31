@@ -33,12 +33,12 @@ sudo apt install git build-essential bc bison flex libssl-dev libelf-dev libdw-d
 Install Rust with [rustup](https://rustup.rs), then exactly this toolchain and this version of bindgen:
 
 ```sh
-rustup toolchain install 1.99.1 --profile minimal --component rust-src,rustfmt
-cargo +1.99.1 install --locked --version 0.72.1 bindgen-cli
+rustup toolchain install 1.101.0 --profile minimal --component rust-src,rustfmt
+cargo +1.101.0 install --locked --version 0.72.1 bindgen-cli
 ```
 
 The kernel and the modules must be built by the same compiler. `pigra.sh` checks that and never picks another one. If
-your Rust 1.99.1 was not installed by rustup, name it: `PIGRA_RUSTC=/path/to/rustc ./pigra.sh ...`.
+your Rust 1.101.0 was not installed by rustup, name it: `PIGRA_RUSTC=/path/to/rustc ./pigra.sh ...`.
 
 ## 2. Kernel
 

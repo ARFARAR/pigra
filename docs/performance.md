@@ -14,16 +14,16 @@ of 800x600 and 23 off screen, alternately, over 30 minutes. Median, with the 10t
 
 | | pigra | C drivers | ratio |
 |---|---|---|---|
-| window: score | 1575 (1572–1580) | 1578 (1568–1584) | 99.8 % |
-| window: build, fps | 3350 (3340–3373) | 3364 (3342–3379) | 99.6 % |
-| window: shading, fps | 2759 (2748–2773) | 2762 (2748–2775) | 99.9 % |
-| window: refract, fps | 107 (107–107) | 107 (107–107) | 100.0 % |
-| window: terrain, fps | 86 (85–86) | 86 (86–86) | 100.0 % |
-| off screen: score | 590 (588–592) | 591 (589–595) | 99.8 % |
-| off screen: build, fps | 1128 (1125–1133) | 1136 (1128–1138) | 99.3 % |
-| off screen: shading, fps | 1049 (1040–1056) | 1051 (1043–1061) | 99.8 % |
-| off screen: refract, fps | 103 (103–103) | 103 (103–103) | 100.0 % |
-| off screen: terrain, fps | 84 (84–84) | 84 (84–84) | 100.0 % |
+| window: score | 1576 (1568–1583) | 1556 (1544–1580) | 101.3 % |
+| window: build, fps | 3358 (3332–3379) | 3292 (3269–3380) | 102.0 % |
+| window: shading, fps | 2760 (2747–2779) | 2752 (2712–2771) | 100.3 % |
+| window: refract, fps | 105 (105–107) | 105 (105–106) | 100.0 % |
+| window: terrain, fps | 85 (84–85) | 84 (83–86) | 101.2 % |
+| off screen: score | 591 (588–592) | 589 (586–592) | 100.3 % |
+| off screen: build, fps | 1131 (1126–1136) | 1133 (1129–1138) | 99.8 % |
+| off screen: shading, fps | 1049 (1043–1057) | 1044 (1032–1055) | 100.5 % |
+| off screen: refract, fps | 103 (101–103) | 101 (101–103) | 102.0 % |
+| off screen: terrain, fps | 84 (83–84) | 83 (82–84) | 101.2 % |
 
 ## 3D next to a 4K video
 
@@ -50,11 +50,11 @@ stacks are identical: the `framemd5` of every whole clip is the same.
 
 | clip | pigra | C drivers |
 |---|---|---|
-| 3840x2160, 60 fps, 8 bit, 118 Mbit/s | 97 | 96 |
-| 3840x2160, 24 fps, 10 bit, 3.6 Mbit/s | 63 | 63 |
-| 3840x2160, 24 fps, 10 bit, 29 Mbit/s | 63 | 64 |
-| 1920x1080, 24 fps, 8 bit, 7.7 Mbit/s | 361 | 362 |
-| 1920x1080, 24 fps, 10 bit, 7.8 Mbit/s | 243 | 243 |
+| 3840x2160, 60 fps, 8 bit, 118 Mbit/s | 95 | 94 |
+| 3840x2160, 24 fps, 10 bit, 3.6 Mbit/s | 59 | 60 |
+| 3840x2160, 24 fps, 10 bit, 29 Mbit/s | 61 | 61 |
+| 1920x1080, 24 fps, 8 bit, 7.7 Mbit/s | 356 | 356 |
+| 1920x1080, 24 fps, 10 bit, 7.8 Mbit/s | 234 | 234 |
 
 ## mpv with and without `hwdec=auto`
 
@@ -88,5 +88,7 @@ The rest of the time is the encoder, which runs on the CPU. A slower preset leav
 - `config.txt`: `arm_freq=2900`, `v3d_freq=1350`, `over_voltage_delta=20000`.
 - Kernel command line: `iommu.strict=0`, as the desktop of the author runs; 320 MiB of CMA.
 - Two monitors, 3440x1440 at 60 Hz and at 100 Hz.
-- Linux 7.4.0 (`rpi-7.4.y`, `3e8f79254681`), rustc 1.99.1, Mesa 26.2.8, FFmpeg 7.1.6, labwc 0.20.2, glmark2 2023.01.
+- Linux 7.4.0 (`rpi-7.4.y`, `3e8f79254681`), rustc 1.101.0, Mesa 26.2.8, FFmpeg 7.1.6, labwc 0.20.2, glmark2 2023.01.
 - CPU governor: `ondemand`.
+- The tables of glmark2 alone and of HEVC decoding are from this build. The other sections were measured with the
+  build before it (rustc 1.99.1).

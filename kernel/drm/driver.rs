@@ -180,6 +180,16 @@ fn uninstall_pv_irq(inst: usize) {
     }
 }
 
+/// The result of the vblank IRQ install of PV `inst`. A failure fails the bind, as
+/// in `vc4_crtc_bind` (vc4_crtc.c:1552-1557), logged unless it is a deferral.
+fn pv_irq_result(dev: &kernel::device::Device, inst: usize, rc: core::ffi::c_int) -> Result {
+    kernel::error::to_result(rc).inspect_err(|e| {
+        if *e != EPROBE_DEFER {
+            dev_err!(dev, "pigra-drm: PV{} IRQ install failed: {:?}\n", inst, e);
+        }
+    })
+}
+
 /// Undo of probe's `pm_runtime_enable` on HDMI `inst` and the end of the device
 /// pointer's life, for `PinnedDrop` and the failure path of probe. Upstream uses
 /// `devm_pm_runtime_enable` (vc4_hdmi.c:3336), undone with the bind.
@@ -257,7 +267,7 @@ fn reset_probe_statics() {
     // already put here, so this only forgets (and logs) a pair a modeset left
     // open, and must run after the nulling above so that it cannot touch a clock.
     crate::mode_configure::bvb_close_open_pairs(/*clocks_live=*/ false);
-    // Close the dlist allocator's HVS reads before the base they use goes.
+    // Stop the dlist sweep and its HVS reads before the base they use goes.
     crate::plane_alloc::set_hw_live(false);
     // Published right after the base, so cleared right before it.
     crate::plane_update::HVS_STEPPING_RAW.store(u32::MAX, Ordering::Release);
@@ -441,6 +451,10 @@ unsafe extern "C" {
     fn pigra_drm_pm_runtime_enable(dev: *mut core::ffi::c_void);
     fn pigra_drm_pm_runtime_disable(dev: *mut core::ffi::c_void);
 
+    /// Claims the HVS register range for the bind (of_node_shim.c): 0 or a
+    /// negative errno, already logged.
+    fn pigra_drm_claim_hvs_regs(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+
     /// hdmi_pm_shim.c: 0 when `hdmi` is bound to `pigra-hdmi` as HDMI `instance`,
     /// otherwise `-EPROBE_DEFER` (recorded with `dev_err_probe` on `probing`) or
     /// `-EBUSY` (logged).
@@ -616,10 +630,12 @@ impl PinnedDrop for PigraDrmDriver {
         // waits for any hook already inside the gate.
         // SAFETY: void FFI; process context, no lock held.
         unsafe { pigra_drm_hw_kill() };
-        // From here the dlist allocator does bookkeeping only. Plane and CRTC
-        // states outlive this unbind (`drm_mode_config_cleanup` destroys them at
-        // the drm release), and retiring them must not read FRCNT once the statics
-        // are nulled and the clocks are off.
+        // The stale dlists go, the sweep work is cancelled and no end-of-frame
+        // interrupt can start it again; from here the dlist pool does bookkeeping
+        // only. Plane and CRTC states outlive this unbind
+        // (`drm_mode_config_cleanup` destroys them at the drm release), and
+        // retiring them must not read FRCNT once the statics are nulled and the
+        // clocks are off.
         crate::plane_alloc::set_hw_live(false);
 
         // No async page flip can be armed any more (`unplug` waited out the ioctls,
@@ -832,11 +848,28 @@ impl platform::Driver for PigraDrmDriver {
         let statics_guard = ScopeGuard::new(reset_probe_statics);
 
         // ------------------------------------------------------------------
+        // DMA mask of the HVS device, under which every HVS IOVA (framebuffers,
+        // dumb buffers) is mapped: 36 bits, as `vc4_hvs_bind` sets for GEN_6_C and
+        // later before it takes the clocks (vc4_hvs.c:2702-2706). This driver binds
+        // on the HVS node, so this device is also the drm DMA device vc4 makes it
+        // (vc4_hvs.c:2708-2709) and no `drm_dev_set_dma_dev` is needed.
+        // ------------------------------------------------------------------
+        // `DMA_BIT_MASK(36)` of vc4_hvs.c:2703.
+        const HVS_DMA_MASK_BITS: u32 = 36;
+        // SAFETY: probe, before any DMA allocation or mapping on this device
+        // (the requirement of rust/kernel/dma.rs:99-102).
+        unsafe {
+            use kernel::dma::{Device as _, DmaMask};
+            pdev.dma_set_mask_and_coherent(DmaMask::new::<HVS_DMA_MASK_BITS>())?;
+        }
+
+        // ------------------------------------------------------------------
         // 1. HVS clocks.
         // ------------------------------------------------------------------
         // Both by name, as upstream's BCM2712 arm (`vc4_hvs.c:2716-2728`, enabled at
-        // `:2750-2760`; `gen >= VC4_GEN_6_C` takes "core" and "disp"). With "disp"
-        // not held the firmware may gate or scale the display-pipe clock.
+        // `:2750-2760`, with its four error lines; `gen >= VC4_GEN_6_C` takes "core" and
+        // "disp"). With "disp" not held the firmware may gate or scale the display-pipe
+        // clock.
         //
         // Each enable is wrapped in a `ScopeGuard` right after it succeeds, so that
         // every early exit below undoes it: `Clk::drop` only `clk_put`s
@@ -845,11 +878,17 @@ impl platform::Driver for PigraDrmDriver {
         // them inside `try_pin_init!` below; from there `PinnedDrop` owns the
         // disable. (Upstream's `vc4_hvs_bind` returns without disabling them on its
         // later errors, vc4_hvs.c:2762-2791.)
-        let hvs_clk = Clk::get(dev, Some(c_str!("core")))?;
-        hvs_clk.prepare_enable()?;
+        let hvs_clk = Clk::get(dev, Some(c_str!("core")))
+            .inspect_err(|_| dev_err!(dev, "Couldn't get core clock\n"))?;
+        let hvs_disp_clk = Clk::get(dev, Some(c_str!("disp")))
+            .inspect_err(|_| dev_err!(dev, "Couldn't get disp clock\n"))?;
+        hvs_clk
+            .prepare_enable()
+            .inspect_err(|_| dev_err!(dev, "Couldn't enable the core clock\n"))?;
         let hvs_clk = ScopeGuard::new_with_data(hvs_clk, |c: Clk| c.disable_unprepare());
-        let hvs_disp_clk = Clk::get(dev, Some(c_str!("disp")))?;
-        hvs_disp_clk.prepare_enable()?;
+        hvs_disp_clk
+            .prepare_enable()
+            .inspect_err(|_| dev_err!(dev, "Couldn't enable the disp clock\n"))?;
         let hvs_disp_clk = ScopeGuard::new_with_data(hvs_disp_clk, |c: Clk| c.disable_unprepare());
         dev_verbose!(dev, "pigra-drm: HVS core+disp clocks enabled\n");
 
@@ -866,6 +905,8 @@ impl platform::Driver for PigraDrmDriver {
         // ------------------------------------------------------------------
         // 3. HVS MMIO bank, then PV0's bank.
         // ------------------------------------------------------------------
+        // SAFETY: the platform device being probed.
+        kernel::error::to_result(unsafe { pigra_drm_claim_hvs_regs(dev_raw.cast()) })?;
         let hvs_req = pdev.io_request_by_index(0).ok_or(ENODEV)?;
         let hvs: Arc<HvsDevres> =
             Arc::new(hvs_req.iomap_sized::<HVS_IOMEM_SIZE>()?.into_devres()?, GFP_KERNEL)?;
@@ -1043,7 +1084,7 @@ impl platform::Driver for PigraDrmDriver {
                     Some(b)
                 }
                 Err(e) => {
-                    dev_verbose!(
+                    dev_err!(
                         dev,
                         "pigra-drm: pv1 not mapped (errno {}), single-pipe mode\n",
                         e.to_errno()
@@ -1052,11 +1093,25 @@ impl platform::Driver for PigraDrmDriver {
                 }
             };
 
-            // Without the HDMI1 core bank the other HDMI1 banks are not taken.
+            // A window that cannot be mapped is logged and left out (deviation
+            // DEV-146). Without core, dvp or hd the runtime resume below fails the
+            // probe of an enabled HDMI1, as `vc4_hdmi_bind`.
+            let hdmi1_bank = |index| {
+                ForeignBank::acquire(HDMI1_COMPAT, index)
+                    .inspect_err(|e| {
+                        dev_err!(
+                            dev,
+                            "pigra-drm: hdmi1 window {} not mapped (errno {})\n",
+                            index,
+                            e.to_errno()
+                        );
+                    })
+                    .ok()
+            };
             let hdmi1_core = match ForeignBank::acquire(HDMI1_COMPAT, 0) {
                 Ok(b) => Some(b),
                 Err(e) => {
-                    dev_verbose!(
+                    dev_err!(
                         dev,
                         "pigra-drm: hdmi1 not mapped (errno {}), single-controller mode\n",
                         e.to_errno()
@@ -1066,22 +1121,22 @@ impl platform::Driver for PigraDrmDriver {
             };
             let hdmi1_dvp = hdmi1_core
                 .as_ref()
-                .and_then(|_| ForeignBank::acquire(HDMI1_COMPAT, 1).ok());
+                .and_then(|_| hdmi1_bank(1));
             let hdmi1_phy = hdmi1_core
                 .as_ref()
-                .and_then(|_| ForeignBank::acquire(HDMI1_COMPAT, 2).ok());
+                .and_then(|_| hdmi1_bank(2));
             let hdmi1_rm = hdmi1_core
                 .as_ref()
-                .and_then(|_| ForeignBank::acquire(HDMI1_COMPAT, 3).ok());
+                .and_then(|_| hdmi1_bank(3));
             let hdmi1_csc = hdmi1_core
                 .as_ref()
-                .and_then(|_| ForeignBank::acquire(HDMI1_COMPAT, 6).ok());
+                .and_then(|_| hdmi1_bank(6));
             let hdmi1_hd = hdmi1_core
                 .as_ref()
-                .and_then(|_| ForeignBank::acquire(HDMI1_COMPAT, 8).ok());
+                .and_then(|_| hdmi1_bank(8));
             let hdmi1_ram = hdmi1_core
                 .as_ref()
-                .and_then(|_| ForeignBank::acquire(HDMI1_COMPAT, 4).ok());
+                .and_then(|_| hdmi1_bank(4));
 
             // Publish the bases of those that succeeded.
             if let Some(b) = hdmi1_core.as_ref() {
@@ -1385,23 +1440,7 @@ impl platform::Driver for PigraDrmDriver {
         };
 
         // ------------------------------------------------------------------
-        // 4. DMA mask of the HVS device, under which every HVS IOVA (framebuffers,
-        //    dumb buffers) is mapped: 36 bits, as `vc4_hvs_bind` sets for GEN_6_C
-        //    and later (vc4_hvs.c:2702-2706). This driver binds on the HVS node, so
-        //    this device is also the drm DMA device vc4 makes it
-        //    (vc4_hvs.c:2708-2709) and no `drm_dev_set_dma_dev` is needed.
-        // ------------------------------------------------------------------
-        // `DMA_BIT_MASK(36)` of vc4_hvs.c:2703.
-        const HVS_DMA_MASK_BITS: u32 = 36;
-        // SAFETY: probe, before any DMA allocation or mapping on this device
-        // (the requirement of rust/kernel/dma.rs:99-102).
-        unsafe {
-            use kernel::dma::{Device as _, DmaMask};
-            pdev.dma_set_mask_and_coherent(DmaMask::new::<HVS_DMA_MASK_BITS>())?;
-        }
-
-        // ------------------------------------------------------------------
-        // 5. Publish the HVS base and stepping. Probe writes no dlist and no
+        // 4. Publish the HVS base and stepping. Probe writes no dlist and no
         //    `LPTRS`, as `vc4_hvs_bind`: the first `LPTRS` write is
         //    `vc4_hvs_install_dlist` at the first enable (vc4_hvs.c:1768,
         //    :1707-1709), here in `pigra_drm_flush_planes`, which the commit tail
@@ -1432,7 +1471,8 @@ impl platform::Driver for PigraDrmDriver {
                 },
                 Ordering::Release,
             );
-            // The dlist allocator may now sample FRCNT and ENB (sweep, retire).
+            // The dlist pool may now read FRCNT and ENB (retire, sweep), and an
+            // end-of-frame interrupt may start the sweep.
             crate::plane_alloc::set_hw_live(true);
             dev_verbose!(
                 dev,
@@ -1483,7 +1523,7 @@ impl platform::Driver for PigraDrmDriver {
         }
 
         // ------------------------------------------------------------------
-        // 6. PV0 vblank IRQ, after upstream's bind pair (`PV_INTEN = 0; PV_INTSTAT =
+        // 5. PV0 vblank IRQ, after upstream's bind pair (`PV_INTEN = 0; PV_INTSTAT =
         //    VFP_START`, vc4_crtc.c:1550-1551, `irq_handler::pv_bind_clear`), as
         //    `vc4_crtc_bind` requests its IRQ (:1552) right after it. A latch raised
         //    between the pair and the request is harmless: `pv_irq` acks it and
@@ -1513,20 +1553,13 @@ impl platform::Driver for PigraDrmDriver {
                     &mut irq_num,
                 )
             };
-            if rc != 0 {
-                dev_warn!(dev, "pigra-drm: PV0 IRQ install failed: {}\n", rc);
-            } else {
-                crate::irq_handler::PV_IRQ_LINUX[0].store(irq_num as u32, Ordering::Release);
-                dev_verbose!(
-                    dev,
-                    "pigra-drm: PV0 vblank IRQ installed (linux irq {})\n",
-                    irq_num
-                );
-            }
+            pv_irq_result(dev, 0, rc)?;
+            crate::irq_handler::PV_IRQ_LINUX[0].store(irq_num as u32, Ordering::Release);
+            dev_verbose!(dev, "pigra-drm: PV0 vblank IRQ installed (linux irq {})\n", irq_num);
         }
 
         // ------------------------------------------------------------------
-        // 6b. PV1 vblank IRQ, bind pair included; skipped when PV1 was not mapped.
+        // 5b. PV1 vblank IRQ, bind pair included; skipped when PV1 was not mapped.
         // ------------------------------------------------------------------
         let pv1_irq_guard = ScopeGuard::new(|| uninstall_pv_irq(1));
         if let Some(ref pv1_bank) = _pv1_opt {
@@ -1543,24 +1576,13 @@ impl platform::Driver for PigraDrmDriver {
                     &mut irq_num,
                 )
             };
-            if rc != 0 {
-                dev_warn!(
-                    dev,
-                    "pigra-drm: PV1 IRQ install failed (errno {}) — second pipe vblank disabled\n",
-                    rc
-                );
-            } else {
-                crate::irq_handler::PV_IRQ_LINUX[1].store(irq_num as u32, Ordering::Release);
-                dev_verbose!(
-                    dev,
-                    "pigra-drm: PV1 vblank IRQ installed (linux irq {})\n",
-                    irq_num
-                );
-            }
+            pv_irq_result(dev, 1, rc)?;
+            crate::irq_handler::PV_IRQ_LINUX[1].store(irq_num as u32, Ordering::Release);
+            dev_verbose!(dev, "pigra-drm: PV1 vblank IRQ installed (linux irq {})\n", irq_num);
         }
 
         // ------------------------------------------------------------------
-        // 7. drm_dev_register.
+        // 6. drm_dev_register.
         // ------------------------------------------------------------------
         if PIGRA_DRM_ABLATE_FAIL_REGISTER {
             dev_err!(dev, "pigra-drm: test build: drm_dev_register refused on purpose\n");
@@ -1589,6 +1611,12 @@ impl platform::Driver for PigraDrmDriver {
             // shutdown is scalar-in and range-checks `instance` in the shim.
             unsafe {
                 pigra_drm_hw_kill();
+            }
+            // As PinnedDrop: the clock guards drop before `statics_guard`, and the
+            // sweep reads the HVS.
+            crate::plane_alloc::set_hw_live(false);
+            // SAFETY: as above.
+            unsafe {
                 pigra_drm_hdmi_audio_unbind();
                 pigra_drm_hdmi_hpd_free_all();
                 for inst in (0..HDMI_CEC_BANK_BASE.len()).rev() {

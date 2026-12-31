@@ -161,7 +161,7 @@ fn dump_body(this: &HvsDump, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         }
     }
     // `SCALER6_CONTROL.DSP1_TARGET` decoded: the HVS channel 1 output mux
-    // (0 = HDMI1, 2 = TXP1; vc4_kms.c:375-389) that `configure_mode` programs.
+    // (0 = HDMI1, 2 = TXP1; vc4_kms.c:375-389) that the commit tail programs.
     writeln!(
         f,
         "dsp1_target = {}",
@@ -198,7 +198,7 @@ fn dump_body(this: &HvsDump, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         }
         Err(_) => writeln!(f, "SCALER6_CONTROL <out-of-bounds>")?,
     }
-    // Stale dlists freed by force (`plane_alloc::DLIST_FORCED_REUSE_COUNT`);
+    // Stale dlists freed by force (`plane_alloc::DLIST_FORCED_REUSE_COUNT`, expected 0);
     // moves of a plane between channels; refused handle get/put/lookups (must
     // read 0); flushes whose words disagreed with the CRTC's allocation (must
     // read 0); the high-water mark of dlist handles.
@@ -308,6 +308,9 @@ fn dump_body(this: &HvsDump, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             pu::DLIST_MASK_OVERFLOW.load(Relaxed),
             pu::DLIST_LEN_CHANGE_COUNT.load(Relaxed),
         )?;
+        // The `EOF_*` lines below are sampled only while `verbose` is set; without
+        // it their counts stand still and say nothing.
+        writeln!(f, "EOF_SAMPLING = {}", if crate::verbose::enabled() { "on" } else { "off" })?;
         // Values seen in the fetch and error status registers, per frame.
         for (reg, label) in ["FETCHER_STATUS", "FETCH_STATUS", "HANDLE_ERROR"]
             .iter()

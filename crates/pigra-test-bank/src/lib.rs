@@ -8,6 +8,12 @@ use std::collections::HashMap;
 
 use pigra_asm::MmioBank;
 
+/// A wait for the mirror functions that take one: looks at the condition at most
+/// `n` times in each wait, with no clock and no pause. `true` = it held.
+pub fn looks(n: u32) -> impl FnMut(&mut dyn FnMut() -> bool) -> bool {
+    move |cond| (0..n).any(|_| cond())
+}
+
 /// Returns a fixed value for each offset, 0 for an unknown one, and ignores
 /// writes.
 pub struct ReadOnlyBank {

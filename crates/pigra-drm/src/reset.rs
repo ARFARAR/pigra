@@ -19,7 +19,7 @@ use crate::pigra_regs::ctl;
 /// 1. `irq::mask_all` + `irq::clear_pending` (`v3d_irq_disable`; the kernel
 ///    runs `synchronize_irq` between them) — masks all IRQs so no spurious
 ///    events arrive while state is unstable.
-/// 2. `sms::reset(sms_bank, max_iters)` — V3D 7.1 SMS reset; writes
+/// 2. `sms::reset(sms_bank, wait_for)` — V3D 7.1 SMS reset; writes
 ///    `STATE = RESET_REQUEST` to `SMS_REE_CS`, which is the only path that
 ///    clears a wedged binner/render thread after a job timeout on V3D 7.1.
 /// 3. `init_core(core, ver)` — rewrites the per-core invariant registers
@@ -29,7 +29,7 @@ use crate::pigra_regs::ctl;
 /// # Errors
 ///
 /// Returns `Err(SmsError::ResetStuckInTransient)` if the SMS state-machine is
-/// wedged in `ISOLATING_FOR_RESET` or `RESETTING` after `max_iters` polls.
+/// still in `ISOLATING_FOR_RESET` or `RESETTING` when `wait_for` gives up.
 ///
 /// # What is skipped vs upstream `v3d_reset`
 ///
@@ -50,7 +50,7 @@ pub fn pi5_recovery_with_sms<H, C, S>(
     core_bank: &C,
     sms_bank: &S,
     ver: u32,
-    max_iters: u32,
+    wait_for: impl FnMut(&mut dyn FnMut() -> bool) -> bool,
 ) -> Result<(), SmsError>
 where
     H: MmioBank,
@@ -59,7 +59,7 @@ where
 {
     irq::mask_all(hub_bank, core_bank);
     irq::clear_pending(hub_bank, core_bank, ver);
-    sms::reset(sms_bank, max_iters)?;
+    sms::reset(sms_bank, wait_for)?;
     init_core(core_bank, ver);
     irq::enable(hub_bank, core_bank, ver);
     Ok(())
@@ -83,7 +83,7 @@ mod tests {
     use super::*;
     use crate::error::SmsError;
     use crate::pigra_regs::{ctl, hub, sms};
-    use pigra_test_bank::{RecordingBank, StatefulBank};
+    use pigra_test_bank::{RecordingBank, StatefulBank, looks};
     use std::collections::HashMap;
 
     /// Builds a hub StatefulBank whose read_hook returns stored state verbatim
@@ -117,7 +117,7 @@ mod tests {
         let core = RecordingBank::new();
         let sms = sms_bank_idle();
 
-        let result = pi5_recovery_with_sms(&hub, &core, &sms, 71, 16);
+        let result = pi5_recovery_with_sms(&hub, &core, &sms, 71, looks(16));
         assert_eq!(result, Ok(()));
 
         // SMS bank: first write = RESET_REQUEST command to REE_CS.
@@ -152,7 +152,7 @@ mod tests {
         let core = RecordingBank::new();
         let sms = sms_bank_idle();
 
-        pi5_recovery_with_sms(&hub, &core, &sms, 71, 16).unwrap();
+        pi5_recovery_with_sms(&hub, &core, &sms, 71, looks(16)).unwrap();
 
         let core_writes = core.writes.borrow();
         let has_l2sta = core_writes
@@ -188,7 +188,7 @@ mod tests {
             }
         });
 
-        let result = pi5_recovery_with_sms(&hub, &core, &sms_stuck, 71, 4);
+        let result = pi5_recovery_with_sms(&hub, &core, &sms_stuck, 71, looks(4));
         assert_eq!(result, Err(SmsError::ResetStuckInTransient));
     }
 }

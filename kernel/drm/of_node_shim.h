@@ -14,13 +14,19 @@ struct pigra_foreign_node {
 	void __iomem *vaddr;	/* mapped I/O virtual address; NULL on failure   */
 	size_t        size;	/* mapped region byte-length (from DT resource)  */
 	struct device_node *np;	/* OF node reference; kept for put on release    */
+	resource_size_t start;	/* claimed region, with `size`; see `name`       */
+	char *name;		/* its name in /proc/iomem; NULL: not claimed    */
 };
 
 /*
  * pigra_foreign_node_acquire - Locate a sibling DT node by `compatible`
- * string and ioremap its `reg_index`-th resource. It enables no clock: on an
- * HDMI node the first clock is the HSM (bcm2712-rpi-5-b-base.dtsi:255-256), and an
- * enable held per bank would keep runtime PM from ever gating it. A bank's
+ * string, claim its `reg_index`-th resource and ioremap it, as
+ * devm_platform_ioremap_resource and its _byname form do for vc4 (vc4_drv.c:59,
+ * vc4_hdmi.c:3065-3109). The HDMI "hd" window belongs to both HDMI nodes, so it
+ * is mapped without a claim, as upstream (vc4_hdmi.c:3079). A claim lasts until
+ * the release, so a second acquire of a claimed resource fails.
+ * It enables no clock: on an HDMI node the first clock is the HSM
+ * (bcm2712-rpi-5-b-base.dtsi:255-256), and an enable held per bank would keep runtime PM from ever gating it. A bank's
  * clock belongs to its owner: the HDMI ones to the HDMI runtime callbacks
  * (hdmi_pm.rs), the PV has none (bcm2712.dtsi:374-386).
  * @compatible: OF compatible string (NUL-terminated), e.g.
@@ -29,7 +35,8 @@ struct pigra_foreign_node {
  * @out:        Output; zeroed on entry by the C shim, filled on success.
  *
  * Returns 0 on success; negative errno on failure (ENODEV if node not found,
- * ENOMEM on ioremap failure, or the errno of of_address_to_resource).
+ * EBUSY, logged, if another driver holds the region, ENOMEM, or the errno of
+ * of_address_to_resource).
  * On any failure `out` is left zeroed (vaddr == NULL).
  */
 int pigra_foreign_node_acquire(const char *compatible, int reg_index,
@@ -40,7 +47,7 @@ int pigra_foreign_node_acquire(const char *compatible, int reg_index,
  * previously acquired via `pigra_foreign_node_acquire`.
  *
  * Safe to call with a zeroed struct (no-op if vaddr is NULL).
- * Reverses acquisition order: iounmap, of_node_put.
+ * Reverses acquisition order: iounmap, the claim, of_node_put.
  */
 void pigra_foreign_node_release(struct pigra_foreign_node *node);
 
@@ -129,6 +136,14 @@ int pigra_foreign_node_get_device(const char *compatible, struct device **out);
  * pigra_foreign_node_get_device returned. NULL is a no-op.
  */
 void pigra_foreign_node_put_device(struct device *dev);
+
+/*
+ * pigra_drm_claim_hvs_regs - Claims the register range of the HVS for this bind,
+ * as /proc/iomem shows it for vc4. The Rust side maps it: `iomap_exclusive_sized`
+ * would claim it outside /proc/iomem and not give it back (kernel/hevc/driver.rs).
+ * devm releases it at the unbind or after a failed probe. 0 or a negative errno.
+ */
+int pigra_drm_claim_hvs_regs(struct device *dev);
 
 /*
  * pigra_drm_pm_runtime_enable / _disable - Wrap pm_runtime_enable() and

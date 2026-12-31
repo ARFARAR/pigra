@@ -3,11 +3,9 @@
 //! 45-68), the body `v3d_mmu_flush_all` (`:70-82`) runs once runtime PM is
 //! active.
 //!
-//! Poll form: upstream sleeps in `wait_for(COND, 100)` (7.2
-//! `v3d_drv.h:562-589`), but our callers flush under `Devres::try_access`, an
-//! RCU read-side section that must not sleep, so both waits busy-poll a bounded
-//! `max_iters` with `core::hint::spin_loop()` between reads; the register
-//! traffic is the same.
+//! The caller passes the wait, upstream's `wait_for(COND, 100)` (7.4
+//! `v3d_drv.h:562-589`): it sleeps for every caller but one, the binner OOM
+//! work's second flush, which runs under a spinlock (`kernel/v3d/bank.rs`).
 //!
 //! Upstream writes `V3D_MMUC_CONTROL_FLUSH | V3D_MMUC_CONTROL_ENABLE` (no CLEAR
 //! bit). In 7.2 `V3D_MMUC_CONTROL_CLEAR(ver)` is defined (`v3d_regs.h:155`) and
@@ -21,48 +19,47 @@ use super::error::MmuError;
 
 /// Trigger an MMU TLB + MMUC flush and wait for completion.
 ///
-/// `max_iters` is the polling iteration cap for the two wait loops.
-/// Returns `Err(MmucFlushTimeout)` if the MMUC wait exceeds `max_iters`, `Err(TlbClearTimeout)`
+/// `wait_for` looks at a condition until it holds (`true`) or the time is up;
+/// it is called once for each of the two waits.
+/// Returns `Err(MmucFlushTimeout)` if the MMUC wait gives up, `Err(TlbClearTimeout)`
 /// if the TLB-clear wait does (upstream logs which: `v3d_mmu.c:55`, `:65`).
-pub fn flush_all<B: MmioBank>(hub_bank: &B, max_iters: u32) -> Result<(), MmuError> {
+pub fn flush_all<B: MmioBank>(
+    hub_bank: &B,
+    mut wait_for: impl FnMut(&mut dyn FnMut() -> bool) -> bool,
+) -> Result<(), MmuError> {
     // Step 1: trigger MMUC flush (7.2 v3d_mmu.c:49-50).
     hub_bank.write32(V3D_MMUC_CONTROL, muc::FLUSH | muc::ENABLE);
 
     // Step 2: wait for FLUSHING to clear (v3d_mmu.c:52-53).
-    for _ in 0..max_iters {
-        if hub_bank.read32(V3D_MMUC_CONTROL) & muc::FLUSHING == 0 {
-            // Step 3: trigger TLB clear (7.2 v3d_mmu.c:59-60).
-            // Upstream ORs in TLB_CLEAR to preserve any ENABLE bits already set.
-            let ctl_val = hub_bank.read32(V3D_MMU_CTL);
-            hub_bank.write32(V3D_MMU_CTL, ctl_val | ctl::TLB_CLEAR);
-
-            // Step 4: wait for TLB_CLEARING to clear (v3d_mmu.c:62-63).
-            for _ in 0..max_iters {
-                if hub_bank.read32(V3D_MMU_CTL) & ctl::TLB_CLEARING == 0 {
-                    return Ok(());
-                }
-                core::hint::spin_loop();
-            }
-            return Err(MmuError::TlbClearTimeout);
-        }
-        core::hint::spin_loop();
+    if !wait_for(&mut || hub_bank.read32(V3D_MMUC_CONTROL) & muc::FLUSHING == 0) {
+        return Err(MmuError::MmucFlushTimeout);
     }
-    Err(MmuError::MmucFlushTimeout)
+
+    // Step 3: trigger TLB clear (7.2 v3d_mmu.c:59-60).
+    // Upstream ORs in TLB_CLEAR to preserve any ENABLE bits already set.
+    let ctl_val = hub_bank.read32(V3D_MMU_CTL);
+    hub_bank.write32(V3D_MMU_CTL, ctl_val | ctl::TLB_CLEAR);
+
+    // Step 4: wait for TLB_CLEARING to clear (v3d_mmu.c:62-63).
+    if !wait_for(&mut || hub_bank.read32(V3D_MMU_CTL) & ctl::TLB_CLEARING == 0) {
+        return Err(MmuError::TlbClearTimeout);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pigra_test_bank::{RecordingBank, StatefulBank};
+    use pigra_test_bank::{RecordingBank, StatefulBank, looks};
     use std::collections::HashMap;
 
     #[test]
     fn flush_completes_when_bits_already_clear() {
         // RecordingBank.read32 returns 0 → FLUSHING=0 and TLB_CLEARING=0 on
-        // first read → both poll loops exit immediately. Writes are recorded
+        // first read → both waits end at their first look. Writes are recorded
         // so we can verify the MMIO sequence below.
         let bank = RecordingBank::new();
-        flush_all(&bank, 100).unwrap();
+        flush_all(&bank, looks(1)).unwrap();
 
         let writes = bank.writes.borrow();
         // First write: MMUC_CONTROL = FLUSH|ENABLE
@@ -81,7 +78,7 @@ mod tests {
                 v
             }
         });
-        assert_eq!(flush_all(&bank, 10), Err(MmuError::MmucFlushTimeout));
+        assert_eq!(flush_all(&bank, looks(10)), Err(MmuError::MmucFlushTimeout));
     }
 
     #[test]
@@ -94,6 +91,6 @@ mod tests {
                 v
             }
         });
-        assert_eq!(flush_all(&bank, 10), Err(MmuError::TlbClearTimeout));
+        assert_eq!(flush_all(&bank, looks(10)), Err(MmuError::TlbClearTimeout));
     }
 }

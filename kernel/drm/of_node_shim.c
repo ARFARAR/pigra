@@ -19,6 +19,9 @@
 #include <linux/reset.h>
 #include <linux/err.h>
 #include <linux/errno.h>
+#include <linux/ioport.h>
+#include <linux/printk.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 
 #include "of_node_shim.h"
@@ -43,15 +46,69 @@ int  pigra_foreign_node_get_device(const char *compatible, struct device **out);
 void pigra_foreign_node_put_device(struct device *dev);
 void pigra_drm_pm_runtime_enable(struct device *dev);
 void pigra_drm_pm_runtime_disable(struct device *dev);
+int  pigra_drm_claim_hvs_regs(struct device *dev);
 int  pigra_drm_hdmi_reset_control_reset(unsigned int hdmi_idx);
 void pigra_drm_hdmi_reset_control_put(unsigned int hdmi_idx);
+
+// The `reg-names` entry of the register window both HDMI nodes list.
+#define PIGRA_HDMI_SHARED_REG	"hd"
+
+// See of_node_shim.h. The request half of devm_platform_ioremap_resource
+// (vc4_hvs.c:2675; lib/devres.c:134-157), under its name.
+int pigra_drm_claim_hvs_regs(struct device *dev)
+{
+	const struct resource *res;
+	const char *name;
+
+	res = platform_get_resource(to_platform_device(dev), IORESOURCE_MEM, 0);
+	if (!res)
+		return dev_err_probe(dev, -EINVAL, "pigra-drm: no HVS registers\n");
+	name = devm_kasprintf(dev, GFP_KERNEL, "%s %s", dev_name(dev), res->name);
+	if (!name)
+		return -ENOMEM;
+	if (!devm_request_mem_region(dev, res->start, resource_size(res), name))
+		return dev_err_probe(dev, -EBUSY,
+				     "can't request region for resource %pR\n", res);
+	return 0;
+}
+
+// The claim of __devm_ioremap_resource (lib/devres.c:144-160), under its name:
+// "<device> <resource>", the device being named by its first `reg` entry
+// (of_device_make_bus_id). A node that is disabled has no device to ask.
+static int pigra_foreign_node_claim(struct device_node *np,
+				    const struct resource *res,
+				    struct pigra_foreign_node *out)
+{
+	struct resource first;
+	char *name;
+	int ret;
+
+	ret = of_address_to_resource(np, 0, &first);
+	if (ret)
+		return ret;
+
+	name = kasprintf(GFP_KERNEL, "%llx.%pOFn %s",
+			 (unsigned long long)first.start, np, res->name);
+	if (!name)
+		return -ENOMEM;
+
+	if (!request_mem_region(res->start, resource_size(res), name)) {
+		pr_err("pigra-drm: can't request region for resource %pR (%s)\n",
+		       res, name);
+		kfree(name);
+		return -EBUSY;
+	}
+
+	out->start = res->start;
+	out->name  = name;
+	return 0;
+}
 
 int pigra_foreign_node_acquire(const char *compatible, int reg_index,
 			       struct pigra_foreign_node *out)
 {
 	struct device_node *np;
 	struct resource res;
-	void __iomem *vaddr;
 	int ret;
 
 	// Zero the output struct first, so that any failure path leaves it clean.
@@ -70,18 +127,28 @@ int pigra_foreign_node_acquire(const char *compatible, int reg_index,
 		return ret;
 	}
 
-	// ioremap returns a kernel virtual address or NULL.
-	vaddr = ioremap(res.start, resource_size(&res));
-	if (!vaddr) {
-		of_node_put(np);
-		return -ENOMEM;
+	out->size = resource_size(&res);
+	out->np   = np;  // reference dropped in pigra_foreign_node_release
+
+	// vc4_hdmi.c:3070-3079: every window but the shared one is claimed.
+	if (strcmp(res.name, PIGRA_HDMI_SHARED_REG)) {
+		ret = pigra_foreign_node_claim(np, &res, out);
+		if (ret)
+			goto err_release;
 	}
 
 	// No clock is enabled here, see of_node_shim.h.
-	out->vaddr = vaddr;
-	out->size  = resource_size(&res);
-	out->np    = np;  // reference dropped in pigra_foreign_node_release
+	out->vaddr = ioremap(res.start, resource_size(&res));
+	if (!out->vaddr) {
+		ret = -ENOMEM;
+		goto err_release;
+	}
 	return 0;
+
+err_release:
+	pigra_foreign_node_release(out);
+	memset(out, 0, sizeof(*out));
+	return ret;
 }
 
 void pigra_foreign_node_release(struct pigra_foreign_node *node)
@@ -89,10 +156,15 @@ void pigra_foreign_node_release(struct pigra_foreign_node *node)
 	if (!node)
 		return;
 
-	// Reverse order: iounmap, of_node_put.
+	// Reverse order: iounmap, the claim, of_node_put.
 	if (node->vaddr) {
 		iounmap(node->vaddr);
 		node->vaddr = NULL;
+	}
+	if (node->name) {
+		release_mem_region(node->start, node->size);
+		kfree(node->name);
+		node->name = NULL;
 	}
 	if (node->np) {
 		of_node_put(node->np);

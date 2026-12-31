@@ -17,12 +17,14 @@
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/export.h>
+#include <linux/ioport.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/platform_device.h>
 #include <linux/printk.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -74,11 +76,11 @@ MODULE_PARM_DESC(video_nr, "decoder video device number");
 // This driver's own parameter; upstream has none.
 PIGRA_DEFINE_VERBOSE_PARAM("log the steps of mode setting, job and buffer handling");
 
-/* `debug` for the Rust side, which prints its counterpart of upstream's
- * hevc_d_dbg(2, ...) "Missing unused DPB ent" (hevc_d_h265.c:1903-1906) at
- * debug >= 2. Upstream's level-1 lines (cmd/PU/Coeff realloc, :286, :2140,
- * :2152) print there under `verbose`. READ_ONCE: the 0644 sysfs file may change
- * it at any time. */
+/* `debug` for the Rust side, which prints its counterparts of upstream's
+ * hevc_d_dbg lines in hevc_d_h265.c at their levels: cmd/PU/Coeff realloc at 1
+ * (:286, :2140, :2152), a full PU or Coeff buffer (:2177) and "Missing unused
+ * DPB ent" (:1904) at 2. READ_ONCE: the 0644 sysfs file may change it at any
+ * time. */
 int pigra_hevc_c_debug_level(void)
 {
 	return READ_ONCE(pigra_hevc_v4l2_debug);
@@ -674,10 +676,10 @@ static int pigra_hevc_try_ctrl_sps(struct v4l2_ctrl *ctrl)
 	struct pigra_hevc_dev *const dev = ctx->dev;
 	int reason;
 
-	// Accept the unset SPS. The control's own default is all-zero
-	// (v4l2-ctrls-core.c std_init_compound has no HEVC_SPS case), and
+	// Accept the unset SPS. The control's own default has width 0
+	// (v4l2-ctrls-core.c:192-197 sets chroma_format_idc only), and
 	// v4l2-compliance requires VIDIOC_TRY_EXT_CTRLS of the current value to
-	// succeed; upstream refuses it, because chroma_format_idc is 0.
+	// succeed; upstream refuses it by its size (hevc_d_h265.c:2447).
 	// "Unset" is upstream's own predicate is_sps_set (hevc_d_video.h:17-20,
 	// width == 0), and decoding with it is refused where upstream refuses
 	// it (hevc_d_h265.c:1618-1621 "SPS never set"; prepare_job's
@@ -943,7 +945,7 @@ static int pigra_hevc_queue_setup(struct vb2_queue *vq, unsigned int *nbufs,
 		// (:501-502), and prepare_job refuses a frame whose buffer has
 		// more than one plane ("Capture planes (%d) != 1",
 		// hevc_d_h265.c:1727-1731). The OUTPUT count is checked here,
-		// which upstream does not do.
+		// which upstream does not do (deviation DEV-151).
 		if ((V4L2_TYPE_IS_OUTPUT(vq->type) ||
 		     expected_nplanes == PIGRA_HEVC_DST_PLANES) &&
 		    *nplanes != expected_nplanes)
@@ -1637,9 +1639,11 @@ static void pigra_hevc_device_run(void *priv)
 			       dst_fmt.plane_fmt[1].sizeimage },
 	};
 	/* arm_async reaches the module statics (queue, banks), so it runs only
-	 * for the live bind. A refused frame takes the ERROR leg below: a
-	 * device_run after the unbind comes from a request fd or the m2m
-	 * job_work, and its buffers must still be returned. */
+	 * for the live bind. A frame the gate refuses takes the ERROR leg
+	 * below: a device_run after the unbind comes from a request fd or the
+	 * m2m job_work, and its buffers must still be returned. The job queue
+	 * is out of reach then, so it does not wait for an older frame the
+	 * unbind is still draining. */
 	idx = pigra_hevc_live_enter(dev);
 	if (idx < 0) {
 		pigra_hevc_live_refused(dev, "device_run");
@@ -1650,22 +1654,30 @@ static void pigra_hevc_device_run(void *priv)
 			sps, pps, dec, scaling, slices,
 			slice_elems, (u64)src_dma, (u64)dst_dma_y, (u64)dst_dma_uv,
 			src_size, &dst_desc);
-		pigra_hevc_live_exit(idx);
-	}
-
-	if (ret) {
-		/* Every path that abandons a frame logs it, as upstream does
-		 * at each `goto fail`. The Rust checks print the offending
-		 * values (reject_warn!); this line adds the errno and the
-		 * frame. Rate-limited because it can fire per frame. A
-		 * liveness-gate refusal is logged by
-		 * pigra_hevc_live_refused. */
-		if (idx >= 0)
+		if (ret) {
+			/* Every path that abandons a frame logs it, as
+			 * upstream does at each `goto fail`. The Rust checks
+			 * print the offending values (reject_warn!); this line
+			 * adds the errno and the frame. Rate-limited because
+			 * it can fire per frame. A liveness-gate refusal is
+			 * logged by pigra_hevc_live_refused. */
 			pigra_hevc_err_ratelimited(&dev->v4l2_dev,
 						   "pigra_hevc: arm_async failed (%d), dropping frame: %ux%u slices=%u bytesused=%u fmt=%#x\n",
 						   ret, dst_fmt.width,
 						   dst_fmt.height, slice_elems,
 						   src_size, dst_fmt.pixelformat);
+			/* Upstream completes it in order (hevc_d_h265.c:2392,
+			 * :2239-2242). Once it is queued the IRQ thread may
+			 * complete it at any time: ctx, the buffers and the
+			 * request are not ours any more. */
+			if (pigra_hevc_rs_queue_refused(ctx, ctx->rs_stream,
+							src, dst, src_req))
+				ret = 0;
+		}
+		pigra_hevc_live_exit(idx);
+	}
+
+	if (ret) {
 		/* The buffers are off the queues, so each is completed here
 		 * and job_finish is called separately. Upstream's fail leg
 		 * completes the controls first (hevc_d_h265.c:2618-2620);
@@ -2435,6 +2447,38 @@ u64 pigra_hevc_ktime_ns(void)
 	return ktime_get_ns();
 }
 
+
+/* The request half of devm_platform_ioremap_resource_byname
+ * (__devm_ioremap_resource, lib/devres.c), for "intc" and "hevc" in the order
+ * of hevc_d_hw.c:419-425; the Rust side maps them. The name is the one
+ * /proc/iomem shows for the in-tree driver. */
+int pigra_hevc_claim_regs(void *dev_ptr)
+{
+	static const char *const banks[] = { "intc", "hevc" };
+	struct device *dev = dev_ptr;
+	struct resource *res;
+	const char *name;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(banks); i++) {
+		res = platform_get_resource_byname(to_platform_device(dev),
+						   IORESOURCE_MEM, banks[i]);
+		if (!res)
+			return dev_err_probe(dev, -EINVAL,
+					     "pigra_hevc: no %s registers\n",
+					     banks[i]);
+		name = devm_kasprintf(dev, GFP_KERNEL, "%s %s", dev_name(dev),
+				      res->name);
+		if (!name)
+			return -ENOMEM;
+		if (!devm_request_mem_region(dev, res->start,
+					     resource_size(res), name))
+			return dev_err_probe(dev, -EBUSY,
+					     "can't request region for resource %pR\n",
+					     res);
+	}
+	return 0;
+}
 
 /* Mirror of get_max_clock_rate (hevc_d_hw.c:377-396), called where upstream
  * calls it: probe, before the power-on that needs the rate

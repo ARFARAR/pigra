@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 //
 // V3D reset shim for Pi 5: the kernel has no Rust bindings for
-// <linux/reset.h>, so the bind's reset handle is taken and used here.
+// <linux/reset.h>, so the bind's reset handle is taken and used here, with two
+// calls of upstream's probe that have no Rust binding either.
 //
 // Entry points:
 //
@@ -9,6 +10,7 @@
 //   pigra_v3d_reset_forget()           — teardown: unpublish it
 //   pigra_v3d_reset_control_reset()    — atomic reset pulse, every GPU reset
 //   pigra_v3d_clk_err_probe()          — probe: upstream's clock-lookup error
+//   pigra_v3d_request_regs()           — probe: reserve the register ranges
 //
 // The V3D clock is not taken here: upstream has one consumer of `fw-clk-v3d`,
 // `devm_clk_get_optional(dev, NULL)` (7.2 v3d_drv.c:367), and so has pigra,
@@ -58,6 +60,8 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/errno.h>
+#include <linux/ioport.h>
+#include <linux/platform_device.h>
 #include "../common/verbose.h"
 
 // Forward declarations — avoids -Wmissing-prototypes / -Wno-previous-prototype
@@ -66,6 +70,7 @@ int pigra_v3d_reset_get(struct device *dev);
 void pigra_v3d_reset_forget(void);
 int pigra_v3d_reset_control_reset(struct device *dev);
 int pigra_v3d_clk_err_probe(struct device *dev, int err);
+int pigra_v3d_request_regs(struct device *dev);
 
 // The live bind's handle. Invariant: `dev != NULL` iff the bind whose devres
 // owns `rc` is alive; the entry points below act only for that `dev`. Set by
@@ -118,6 +123,36 @@ int pigra_v3d_reset_get(struct device *dev)
 int pigra_v3d_clk_err_probe(struct device *dev, int err)
 {
 	return dev_err_probe(dev, err, "Failed to get V3D clock\n");
+}
+
+// pigra_v3d_request_regs — probe: reserve the three register ranges upstream's
+// `map_regs` reserves (v3d_drv.c:305-310, called at :334, :338, :343), the way
+// `__devm_ioremap_resource` does it (lib/devres.c:134-157: the checks, the
+// name "<device> <range>" in /proc/iomem, the refusal). The maps themselves are
+// probe's (kernel/v3d/driver.rs). devm-owned: given back at unbind and after a
+// failed probe, so the next bind can take them again. Returns 0 or the negative
+// errno probe must fail with.
+int pigra_v3d_request_regs(struct device *dev)
+{
+	static const char * const names[] = { "hub", "core0", "sms" };
+	const struct resource *res;
+	char *pretty_name;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		res = platform_get_resource_byname(to_platform_device(dev),
+						   IORESOURCE_MEM, names[i]);
+		if (!res)
+			return dev_err_probe(dev, -EINVAL, "invalid resource %pR\n", res);
+		pretty_name = devm_kasprintf(dev, GFP_KERNEL, "%s %s",
+					     dev_name(dev), res->name);
+		if (!pretty_name)
+			return -ENOMEM;
+		if (!devm_request_mem_region(dev, res->start, resource_size(res), pretty_name))
+			return dev_err_probe(dev, -EBUSY,
+					     "can't request region for resource %pR\n", res);
+	}
+	return 0;
 }
 
 // pigra_v3d_reset_forget — teardown: unpublish the bind's handle before its
